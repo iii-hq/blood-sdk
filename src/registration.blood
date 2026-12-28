@@ -1,0 +1,75 @@
+/// What a worker tells the engine it has and wants to hear of.
+namespace iii
+
+/// A function this worker hosts, as the engine lists it. The JSON fields hold JSON text.
+pub struct Registration {
+    pub id: str
+    pub description: Option<str> = .None
+    pub request_format: Option<str> = .None
+    pub response_format: Option<str> = .None
+    pub metadata: Option<str> = .None
+    /// Left out of the engine's public listings; only an engine with `observe.v2` takes it.
+    pub hidden: bool = false
+}
+
+fn registration_frame(r: Registration) -> std.bytes.Bytes {
+    let frame = message("registerfunction")
+    frame.text("id", r.id)
+    frame.text_if("description", r.description)
+    raw_if(mut frame, "request_format", r.request_format)
+    raw_if(mut frame, "response_format", r.response_format)
+    raw_if(mut frame, "metadata", r.metadata)
+    if r.hidden { frame.raw("private", b"true") }
+    frame.finish()
+}
+
+/// Asks the engine to call `target` after each call of `source` that passes the filter. The JSON
+/// fields hold JSON text.
+pub struct Observation {
+    pub source: str
+    pub target: str
+    pub args: Option<str> = .None
+    pub filters: Option<str> = .None
+    pub capture: Option<str> = .None
+    pub metadata: Option<str> = .None
+    pub source_namespace: Option<str> = .None
+}
+
+fn observation_frame(o: Observation, id: str, space: Option<str>) -> std.bytes.Bytes {
+    let source = Members.new()
+    source.text("function_id", o.source)
+    source.text_if("namespace", scoped_namespace(o.source, o.source_namespace, space))
+    raw_if(mut source, "args", o.args)
+    raw_if(mut source, "filters", o.filters)
+    raw_if(mut source, "capture", o.capture)
+    let target = Members.new()
+    target.text("function_id", o.target)
+    target.text_if("namespace", space)
+    let frame = message("observe")
+    frame.text("id", id)
+    frame.raw("source", source.finish())
+    frame.raw("target", target.finish())
+    raw_if(mut frame, "metadata", o.metadata)
+    frame.finish()
+}
+
+/// A message of this kind, still open.
+fn message(kind: str) -> Members {
+    let frame = Members.new()
+    frame.text("type", kind)
+    frame
+}
+
+priv fn raw_if(mut frame: Members, key: str, json: Option<str>) {
+    if json is .Some(text) { frame.raw(key, text) }
+}
+
+/// Where a call resolves: the namespace it names; for the engine's own functions `default`;
+/// otherwise the worker's.
+fn scoped_namespace(function_id: str, named: Option<str>, worker: Option<str>) -> Option<str> {
+    if named is .Some(space) { return .Some(space.clone()) }
+    if function_id.starts_with("engine::") || function_id.starts_with("configuration::") {
+        return .Some("default")
+    }
+    worker.clone()
+}

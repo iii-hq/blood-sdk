@@ -1,0 +1,761 @@
+/// The iii worker SDK for Blood: a client of the engine's WebSocket protocol, the one the Rust,
+/// Node and Python SDKs speak.
+///
+/// A worker makes a [[Client]], registers its functions on it, and in one scope runs the client and
+/// takes its calls:
+///
+///     let client = iii.Client.new(options)?
+///     client.register(iii.Registration { id: "demo::hello" })
+///     scope {
+///         fork { run_workers(32, { _ => while client.next_call() is .Some(call) { serve(client, call) } }) }
+///         client.run()
+///     }
+///     client.close()
+///
+/// [[Client.stop]] ends it all, from any task.
+namespace iii
+
+/// What a worker's tasks may use of the machine, all at once. The environment and the terminal are
+/// for the program's first task alone.
+pub bundle World = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Random.Live,
+    std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess
+}
+
+const MS: u64 = 1_000_000
+
+/// How long a call waits for its answer when it doesn't say.
+pub const DEFAULT_TIMEOUT: u64 = 30_000 * MS
+
+/// This package's version, as telemetry names it.
+const VERSION: str = "0.1.0"
+
+const DEFAULT_NAMESPACE: str = "default"
+
+/// Who the worker is and where its engine is.
+pub struct Options {
+    pub url: str
+    pub name: str
+    pub version: str
+    pub description: Option<str> = .None
+    pub space: Option<str> = .None
+}
+
+pub enum CallError {
+    /// The engine or the function answered with an error.
+    Remote { body: ErrorBody }
+    Timeout
+    /// The worker stops.
+    Cancelled
+}
+
+pub fn CallError.message(e: CallError) -> str {
+    match e {
+        .Remote(body) => "remote error (${body.code}): ${body.message}"
+        .Timeout => "invocation timed out"
+        .Cancelled => "iii is not connected"
+    }
+}
+
+/// The code of a remote error.
+pub fn CallError.code(e: CallError) -> Option<str> {
+    match e {
+        .Remote(body) => .Some(body.code.clone())
+        _ => .None
+    }
+}
+
+/// One invocation of a function this worker hosts.
+pub struct Call {
+    pub function_id: str
+    /// `None` when nobody waits for the answer.
+    pub invocation_id: Option<str>
+    pub data: std.json.Value
+    pub caller: Option<Caller>
+    pub activation: Option<Activation>
+    observe_depth: u64
+    traceparent: Option<str>
+    baggage: Option<str>
+    /// The call as a part of its trace; `None` when telemetry is off.
+    span: Option<iii.otel.Span>
+}
+
+/// The span the call runs in, for the logs and requests made for it.
+pub fn Call.trace(call: Call) -> Option<iii.otel.SpanContext> {
+    match call.span {
+        .Some(span) => .Some(span.context.clone())
+        .None => .None
+    }
+}
+
+/// What a call made for this one says of it.
+pub fn Call.origin(call: Call) -> Origin {
+    let who = Members.new()
+    who.text("function_id", call.function_id)
+    who.text_if("invocation_id", call.invocation_id)
+    if call.caller is .Some(caller) {
+        let parent = Members.new()
+        parent.text_if("worker_id", caller.worker_id)
+        parent.text_if("worker_name", caller.worker_name)
+        parent.text_if("function_id", caller.function_id)
+        parent.text_if("invocation_id", caller.invocation_id)
+        who.raw("parent", parent.finish())
+    }
+    Origin {
+        caller: text_of(who.finish())
+        observe_depth: call.observe_depth
+        traceparent: call.traceparent.clone()
+        baggage: call.baggage.clone()
+    }
+}
+
+/// The invocation a call is made for, as [[Call.origin]] gives it. The default is none.
+@derive(Default)
+pub struct Origin {
+    /// JSON text; empty for none.
+    caller: str = ""
+    observe_depth: u64 = 0
+    traceparent: Option<str> = .None
+    baggage: Option<str> = .None
+}
+
+/// A call to make. `data` is JSON text.
+pub struct Request {
+    pub function_id: str
+    pub data: str
+    pub timeout_ns: u64 = DEFAULT_TIMEOUT
+    pub space: Option<str> = .None
+}
+
+enum Outgoing {
+    Text { text: std.bytes.Bytes }
+    Pong { payload: std.bytes.Bytes }
+}
+
+struct Hosted {
+    frame: std.bytes.Bytes
+    needs_v2: bool
+    /// The observers the engine placed on the function.
+    observers: Set<str>
+}
+
+struct Observer {
+    frame: std.bytes.Bytes
+    state: str
+    /// The engine refused or disposed it: it is not placed again.
+    over: bool
+    /// Placed a second time on this connection.
+    again: bool
+}
+
+/// Everything the connection and the tasks share, behind one mutex.
+struct State {
+    connected: bool
+    /// What the engine said it speaks; `None` until it said so on this connection.
+    observes: Option<bool>
+    observes_v2: bool
+    worker_id: Option<str>
+    reattach_token: Option<str>
+    hosted: Map<str, Hosted>
+    observers: Map<str, Observer>
+    queue: Vec<Outgoing>
+    /// A wake-up is on its way to the writer, or the writer is at work.
+    waking: bool
+    /// Ends the wait of the session, while it has a connection.
+    alarm: Option<std.sync.InboxSignal>
+    refusal: Option<str>
+}
+
+priv enum Reply {
+    Value { value: std.json.Value }
+    Failure { body: ErrorBody }
+}
+
+/// A call that waits for its answer.
+priv struct Pending { id: str, answer: std.sync.Sink<Reply> }
+
+pub struct Client {
+    options: Options
+    endpoint: iii.ws.Endpoint
+    headers: Vec<str>
+    metadata: str
+    shared: Mutex<State>
+    pending: Mutex<Vec<Pending>>
+    calls: std.sync.Channel<Call>
+    wake: std.sync.Channel<u8>
+    stopping: std.sync.WaitFlag
+    pub telemetry: iii.otel.Telemetry
+    telemetry_endpoint: iii.ws.Endpoint
+}
+
+/// Makes a client; [[Client.run]] connects it. `III_WORKER_NAME` and `III_NAMESPACE` override what
+/// the options say, `III_TOKEN` is sent as a bearer token, and `SSL_CERT_FILE` names the
+/// certificates to trust in place of the system's.
+pub fn Client.new(move options: Options) -> Client needs { iii.World, std.sys.Env } fails { iii.ws.WsError } {
+    let settings = iii.otel.Settings.read(program_name() ?? options.name.clone(), VERSION, uuid())
+    Client.new_with(options, settings)?
+}
+
+/// The same, with telemetry as `settings` say.
+pub fn Client.new_with(move options: Options, move settings: iii.otel.Settings) -> Client needs { iii.World, std.sys.Env } fails { iii.ws.WsError } {
+    if set_env("III_WORKER_NAME") is .Some(name) { options.name = name.clone() }
+    if options.space is .None { options.space = set_env("III_NAMESPACE") }
+    let headers: Vec<str> = []
+    if set_env("III_TOKEN") is .Some(token) { headers.push("Authorization: Bearer $token") }
+    let endpoint = iii.ws.Endpoint.parse(options.url)?
+    endpoint.roots = set_env("SSL_CERT_FILE")
+    let telemetry_endpoint = iii.ws.Endpoint { path: telemetry_path(endpoint.path), ..endpoint.clone() }
+    let metadata = register_data(options)
+    Client {
+        options
+        endpoint
+        headers
+        metadata
+        shared: Mutex.new(State {
+            connected: false
+            observes: .None
+            observes_v2: false
+            worker_id: .None
+            reattach_token: .None
+            hosted: Map.new()
+            observers: Map.new()
+            queue: []
+            waking: false
+            alarm: .None
+            refusal: .None
+        })
+        pending: Mutex.new(Vec.new<Pending>())
+        calls: std.sync.Channel.unbounded()
+        wake: std.sync.Channel.new(1)
+        stopping: std.sync.WaitFlag.new()
+        telemetry: iii.otel.Telemetry.new(settings)
+        telemetry_endpoint
+    }
+}
+
+/// Lets everything go. Nothing may use the client any more.
+pub fn Client.close(move c: Client) {
+    let Client { options: _, endpoint: _, headers: _, metadata: _, shared, pending, calls, wake, stopping, telemetry, telemetry_endpoint: _ } = c
+    let State { alarm, .. } = shared.into_inner()
+    if move alarm is .Some(signal) { signal.release() }
+    let waiting = pending.into_inner()
+    let_go_all(move waiting)
+    calls.release()
+    wake.release()
+    stopping.close()
+    telemetry.close()
+}
+
+fn let_go_all(move waiting: Vec<Pending>) {
+    for one in move waiting { one.let_go() }
+}
+
+priv fn Pending.let_go(move p: Pending) {
+    let Pending { id: _, answer } = p
+    answer.release()
+}
+
+/// The path of the engine's telemetry socket: `otel` under the worker's.
+fn telemetry_path(path: str) -> str {
+    let query_at = path.find("?") ?? path.len()
+    let base = path[..query_at].trim_end()
+    if base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    if base.ends_with("/otel") { return path.clone() }
+    "$base/otel${path[query_at..]}"
+}
+
+/// What the program is called on disk: it names the service, as in the other SDKs.
+priv fn program_name() -> Option<str> needs { iii.World } {
+    let path: Option<str> = try std.sys.Fs.read_link("/proc/self/exe")
+    let .Some(found) = path else { return .None }
+    (try found.rsplit_once("/")).ok().map({ move cut => cut.after })
+}
+
+/// A variable that is set to something.
+fn set_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.trim().len() == 0 { .None } else { .Some(value) }
+}
+
+/// What `engine::workers::register` is told.
+priv fn register_data(o: Options) -> str needs { std.sys.Process } {
+    let data = Members.new()
+    data.text("runtime", "blood")
+    data.text("version", o.version)
+    data.text("name", o.name)
+    data.text("os", "linux")
+    data.text_if("description", o.description)
+    data.raw("pid", "${std.sys.Process.pid()}")
+    data.raw("telemetry", b"{\"framework\":\"iii-blood\"}")
+    data.text_if("namespace", o.space)
+    data.raw("features", FEATURES)
+    text_of(data.finish())
+}
+
+pub fn Client.space(c: Client) -> Option<str> { c.options.space.clone() }
+
+/// Whether the engine speaks observe; `None` until it has said so.
+pub fn Client.engine_observes(c: Client) -> Option<bool> { c.shared.with { mut s => s.observes } }
+
+/// Why the engine turned this worker away, once it did for good.
+pub fn Client.refusal(c: Client) -> Option<str> { c.shared.with { mut s => s.refusal.clone() } }
+
+/// Hosts a function. It is registered again after every reconnect.
+pub fn Client.register(c: Client, registration: Registration) {
+    let frame = registration_frame(registration)
+    let needs_v2 = registration.hidden
+    c.shared.with { mut s =>
+        if s.connected && (!needs_v2 || s.observes_v2) { s.queue.push(.Text(frame.clone())) }
+        s.hosted.insert(registration.id.clone(), Hosted { frame: frame.clone(), needs_v2, observers: Set.new() })
+    }
+    c.wake_writer()
+}
+
+/// Takes a function back.
+pub fn Client.unregister(c: Client, function_id: str) {
+    let frame = message("unregisterfunction")
+    frame.text("id", function_id)
+    let text = frame.finish()
+    c.shared.with { mut s =>
+        let had = s.hosted.shift_remove(function_id) is .Some(_)
+        if had && s.connected { s.queue.push(.Text(text.clone())) }
+    }
+    c.wake_writer()
+}
+
+/// Whether any observer listens to a function this worker hosts, as the engine told it.
+pub fn Client.is_observed(c: Client, function_id: str) -> bool {
+    c.shared.with { mut s =>
+        match s.hosted.get_view(function_id) {
+            .Some(hosted) => hosted.observers.len() > 0
+            .None => false
+        }
+    }
+}
+
+/// Places an observer and gives its id. It is placed again after every reconnect.
+pub fn Client.observe(c: Client, observation: Observation) -> str needs { std.sys.Random } {
+    let id = uuid()
+    let frame = observation_frame(observation, id, c.options.space)
+    c.shared.with { mut s =>
+        if s.connected && (s.observes ?? false) { s.queue.push(.Text(frame.clone())) }
+        s.observers.insert(id.clone(), Observer { frame: frame.clone(), state: "pending", over: false, again: false })
+    }
+    c.wake_writer()
+    id
+}
+
+/// Takes an observer back, by the id [[Client.observe]] gave.
+pub fn Client.unobserve(c: Client, id: str) {
+    let frame = message("unobserve")
+    frame.text("id", id)
+    let text = frame.finish()
+    c.shared.with { mut s =>
+        let had = s.observers.shift_remove(id) is .Some(_)
+        if had && s.connected && (s.observes ?? false) { s.queue.push(.Text(text.clone())) }
+    }
+    c.wake_writer()
+}
+
+/// The state of an observer this client placed: `pending`, `active`, `suspended`, `error` or
+/// `disposed`.
+pub fn Client.observer_state(c: Client, id: str) -> Option<str> {
+    c.shared.with { mut s =>
+        match s.observers.get_view(id) {
+            .Some(observer) => .Some(observer.state.clone())
+            .None => .None
+        }
+    }
+}
+
+/// Calls a function and waits for its result.
+pub fn Client.call(c: Client, request: Request, from: Origin) -> std.json.Value needs { std.sys.Random } fails { CallError } {
+    c.hear(c.ask(request, from))?
+}
+
+/// A call whose answer is still to be heard, with [[Client.hear]].
+pub struct Asked {
+    id: str
+    answer: std.sync.Channel<Reply>
+    deadline: u64
+}
+
+/// Calls a function and goes on at once: with several calls under way, they wait side by side.
+pub fn Client.ask(c: Client, request: Request, from: Origin) -> Asked needs { std.sys.Random } {
+    let id = uuid()
+    let answer = std.sync.Channel.new<Reply>(1)
+    let sink = answer.sink()
+    if c.stopping.is_set() {
+        sink.release()
+    } else {
+        c.pending.with { mut p => p.push(Pending { id: id.clone(), answer: move sink }) }
+        c.send(c.invocation(request, .Some(id.clone()), from))
+    }
+    Asked { id, answer, deadline: iii.ws.now_ns() + request.timeout_ns }
+}
+
+/// Waits for the result of a call.
+pub fn Client.hear(c: Client, move asked: Asked) -> std.json.Value fails { CallError } {
+    let Asked { id, answer, deadline } = move asked
+    let now = iii.ws.now_ns()
+    let got = answer.recv_timeout(if deadline > now { deadline - now } else { 0 })
+    if got is .Err(_) { c.forget(id) }
+    answer.release()
+    match move got {
+        .Ok(.Value(value)) => value
+        .Ok(.Failure(body)) => fail .Remote(body)
+        .Err(.Timeout) => fail .Timeout
+        .Err(_) => fail .Cancelled
+    }
+}
+
+/// Calls a function without waiting for it.
+pub fn Client.call_void(c: Client, request: Request, from: Origin) {
+    c.send(c.invocation(request, .None, from))
+}
+
+/// Takes the sender of the answer to call `id`, or `None` when nobody waits for it any more.
+priv fn Client.waiting_for(c: Client, id: str) -> Option<Pending> {
+    c.pending.with { mut p =>
+        for i in 0..p.len() {
+            if p[i].id == id { return (try p.swap_remove(i)).ok() }
+        }
+        .None
+    }
+}
+
+priv fn Client.forget(c: Client, id: str) {
+    if move c.waiting_for(id) is .Some(one) { one.let_go() }
+}
+
+priv fn Client.invocation(c: Client, request: Request, id: Option<str>, from: Origin) -> std.bytes.Bytes {
+    let frame = message("invokefunction")
+    frame.out.reserve(request.data.len() + 512)
+    frame.text_if("invocation_id", id)
+    frame.text("function_id", request.function_id)
+    frame.raw("data", request.data)
+    if id is .None { frame.raw("action", b"{\"type\":\"void\"}") }
+    frame.text_if("namespace", scoped_namespace(request.function_id, request.space, c.options.space))
+    frame.text_if("traceparent", from.traceparent)
+    frame.text_if("baggage", from.baggage)
+    if from.caller.len() > 0 && (c.engine_observes() ?? false) {
+        frame.raw("caller", from.caller)
+        if from.observe_depth > 0 { frame.raw("observe_depth", "${from.observe_depth}") }
+    }
+    frame.finish()
+}
+
+/// Answers a call with a result, given as JSON text.
+pub fn Client.answer(c: Client, call: Call, result: [u8]) needs { std.sys.Clock } {
+    if result.len() > iii.ws.MAX_MESSAGE_BYTES - 4096 {
+        c.refuse(call, ErrorBody { code: "payload_too_large", message: "the result of ${call.function_id} is ${result.len()} bytes" })
+        return
+    }
+    if call.invocation_id is .Some(id) {
+        let frame = message("invocationresult")
+        frame.out.reserve(result.len() + 512)
+        frame.text("invocation_id", id)
+        frame.text("function_id", call.function_id)
+        frame.raw("result", result)
+        frame.text_if("traceparent", call.traceparent)
+        frame.text_if("baggage", call.baggage)
+        c.send(frame.finish())
+    }
+    c.end_span(call, result, .None)
+}
+
+/// Answers a call with an error.
+pub fn Client.refuse(c: Client, call: Call, body: ErrorBody) needs { std.sys.Clock } {
+    if call.invocation_id is .Some(id) {
+        let frame = message("invocationresult")
+        frame.text("invocation_id", id)
+        frame.text("function_id", call.function_id)
+        let error = Members.new()
+        error.text("code", body.code)
+        error.text("message", body.message)
+        error.text_if("stacktrace", body.stacktrace)
+        frame.raw("error", error.finish())
+        frame.text_if("traceparent", call.traceparent)
+        frame.text_if("baggage", call.baggage)
+        c.send(frame.finish())
+    }
+    let text = if body.code == "invocation_failed" { body.message.clone() } else { "remote error (${body.code}): ${body.message}" }
+    c.end_span(call, "{\"error\":${quoted(text)}}", .Some(body.clone()))
+}
+
+/// Queues a message. While there is no connection it waits for the next one.
+fn Client.send(c: Client, move text: std.bytes.Bytes) { c.enqueue(.Text(text)) }
+
+fn Client.enqueue(c: Client, move item: Outgoing) {
+    let wake = c.shared.with { mut s =>
+        s.queue.push(move item)
+        let first = !s.waking
+        s.waking = true
+        first
+    }
+    if wake { c.ring() }
+}
+
+/// Tells whoever writes that messages wait.
+fn Client.wake_writer(c: Client) {
+    let wake = c.shared.with { mut s =>
+        let first = !s.waking
+        s.waking = true
+        first
+    }
+    if wake { c.ring() }
+}
+
+/// Wakes the writer. `waking` lets only one wake-up be under way.
+priv fn Client.ring(c: Client) {
+    if c.endpoint.secure {
+        // The session writes too: a TLS connection can't be split.
+        c.ring_session()
+    } else {
+        // The channel holds one wake-up; when it is full there is one.
+        let _ = c.wake.try_send(1)
+    }
+}
+
+fn Client.ring_session(c: Client) {
+    c.shared.with { mut s =>
+        if s.alarm is .Some(alarm) { let _ = alarm.signal() }
+    }
+}
+
+/// The next call of a function this worker hosts. `None` once the worker stops, or the engine
+/// turned it away for good.
+pub fn Client.next_call(c: Client) -> Option<Call> { (try c.calls.recv()).ok() }
+
+/// Ends [[Client.run]] and every wait on the client.
+pub fn Client.stop(c: Client) {
+    c.stopping.notify_all()
+    c.telemetry.stop()
+    c.calls.close()
+    c.ring_session()
+    let _ = c.wake.try_send(1)
+}
+
+/// Whether [[Client.stop]] was called.
+pub fn Client.is_stopping(c: Client) -> bool { c.stopping.is_set() }
+
+/// Lets time pass; true when the worker stops meanwhile.
+pub fn Client.pause(c: Client, ns: u64) -> bool { c.stopping.wait_timeout(ns) }
+
+/// Handles one message of the engine: a call goes to [[Client.next_call]], everything else is
+/// settled here.
+fn Client.receive(c: Client, bytes: [u8]) needs { iii.World } {
+    let m: Incoming = try { read_incoming(bytes)? } catch {
+        e => {
+            warn("a message that can't be read: $e")
+            return
+        }
+    }
+    match m.kind {
+        "invokefunction" => c.invoked(move m)
+        "invocationresult" => c.settle(move m)
+        "ping" => c.send(message("pong").finish())
+        "workerregistered" => c.welcomed(move m)
+        "functionregistered" => c.function_registered(m)
+        "observeradded" => c.observer_added(m)
+        "observerremoved" => c.observer_removed(m)
+        "observeresult" | "observerstatechanged" => c.observer_changed(m)
+        "registrationrejected" => c.rejected(m)
+        _ => ()
+    }
+}
+
+/// A line of this SDK on the standard error.
+fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("iii: $text") }
+
+priv fn Client.invoked(c: Client, move m: Incoming) needs { iii.World } {
+    let Incoming { invocation_id, function_id: named, data, caller, activation, observe_depth, traceparent, baggage, .. } = m
+    let .Some(function_id) = named else { return }
+    let known = c.shared.with { mut s => s.hosted.contains(function_id) }
+    let call = Call { function_id, invocation_id, data, caller, activation, observe_depth, traceparent, baggage, span: .None }
+    if known {
+        trace_call(mut call, c.telemetry)
+        // It fails only while the worker stops.
+        let _ = c.calls.send(move call)
+    } else {
+        c.refuse(call, ErrorBody { code: "function_not_found", message: "Function not found" })
+    }
+}
+
+/// Starts the call's span, a child of its caller's, unless telemetry is off. What the call then
+/// sends says that it comes from this span, or from the caller's.
+fn trace_call(mut call: Call, telemetry: iii.otel.Telemetry) needs { std.sys.Clock } {
+    let parent: Option<iii.otel.SpanContext> = match call.traceparent {
+        .Some(header) => iii.otel.SpanContext.parse(header)
+        .None => .None
+    }
+    let attributes: Vec<iii.otel.Attribute> = []
+    if call.baggage is .Some(header) {
+        let baggage = iii.otel.read_baggage(header)
+        for entry in baggage { attributes.push(iii.otel.Attribute.text(entry.key, entry.value)) }
+        call.baggage = iii.otel.baggage_header(baggage)
+    }
+    if !telemetry.is_on() {
+        call.traceparent = match parent {
+            .Some(context) => .Some(context.header())
+            .None => .None
+        }
+        return
+    }
+    let span = telemetry.start("execute ${call.function_id}", .Internal, parent, move attributes)
+    call.traceparent = .Some(span.context.header())
+    if span.context.sampled && telemetry.keeps_payloads() {
+        let input = telemetry.payload(call.data)
+        span.event("iii.invocation.input", [
+            iii.otel.Attribute.text("iii.payload.json", input.text),
+            iii.otel.Attribute.flag("iii.payload.truncated", input.truncated),
+        ], std.time.wall_ns())
+    }
+    call.span = .Some(span)
+}
+
+/// Ends the call's span with the result it is answered with, as JSON text, or the error.
+priv fn Client.end_span(c: Client, call: Call, result: [u8], failure: Option<ErrorBody>) needs { std.sys.Clock } {
+    let .Some(span) = call.span else { return }
+    if !span.context.sampled { return }
+    let now = std.time.wall_ns()
+    let events: Vec<str> = []
+    if c.telemetry.keeps_payloads() {
+        let output = c.telemetry.payload_text(result)
+        events.push(iii.otel.event_json("iii.invocation.output", [
+            iii.otel.Attribute.text("iii.payload.json", output.text),
+            iii.otel.Attribute.flag("iii.payload.truncated", output.truncated),
+            iii.otel.Attribute.flag("iii.payload.ok", failure is .None),
+        ], now))
+    }
+    let .Some(body) = failure else {
+        c.telemetry.end(span, events, .Fine)
+        return
+    }
+    let kind = if body.code == "invocation_failed" { "InvocationError" } else { body.code.clone() }
+    events.push(iii.otel.event_json("exception", [
+        iii.otel.Attribute.text("exception.type", kind),
+        iii.otel.Attribute.text("exception.message", body.message),
+        iii.otel.Attribute.text("exception.stacktrace", body.stacktrace ?? ""),
+    ], now))
+    c.telemetry.end(span, events, .Failed(body.message.clone()))
+}
+
+priv fn Client.settle(c: Client, move m: Incoming) {
+    let Incoming { invocation_id, result, failure, .. } = m
+    let .Some(id) = invocation_id else { return }
+    // Nobody waits any more for the answer to a call that timed out.
+    let .Some(one) = move c.waiting_for(id) else { return }
+    let Pending { id: _, answer } = one
+    let reply: Reply = match move failure {
+        .Some(body) => .Failure(body)
+        .None => .Value(result)
+    }
+    let _ = answer.send(move reply)
+    answer.release()
+}
+
+priv fn Client.welcomed(c: Client, move m: Incoming) {
+    let v2 = m.features.contains(FEATURE_OBSERVE_V2)
+    let v1 = v2 || m.features.contains(FEATURE_OBSERVE_V1)
+    let Incoming { worker_id, reattach_token, .. } = m
+    c.shared.with { mut s =>
+        s.worker_id = worker_id
+        s.reattach_token = reattach_token
+        s.observes = .Some(v1)
+        s.observes_v2 = v2
+        if v2 {
+            for hosted in s.hosted.values_view() {
+                if hosted.needs_v2 { s.queue.push(.Text(hosted.frame.clone())) }
+            }
+        }
+        if v1 {
+            for observer in s.observers.values_view() {
+                if !observer.over { s.queue.push(.Text(observer.frame.clone())) }
+            }
+        }
+    }
+    c.wake_writer()
+}
+
+priv fn Client.function_registered(c: Client, m: Incoming) {
+    let .Some(id) = m.id else { return }
+    let .Some(observers) = m.observers else { return }
+    let known = c.shared.with { mut s =>
+        s.hosted.modify(id, { mut hosted =>
+            hosted.observers = Set.new()
+            for observer in observers { hosted.observers.insert(observer.clone()) }
+        })
+    }
+    if !known { return }
+    for observer in observers { c.acknowledge(id, observer, m) }
+}
+
+priv fn Client.observer_added(c: Client, m: Incoming) {
+    let .Some(function_id) = m.function_id else { return }
+    let .Some(observer) = m.observer else { return }
+    let known = c.shared.with { mut s =>
+        s.hosted.modify(function_id, { mut hosted => let _ = hosted.observers.insert(observer.clone()) })
+    }
+    if known { c.acknowledge(function_id, observer, m) }
+}
+
+priv fn Client.acknowledge(c: Client, function_id: str, observer_id: str, m: Incoming) {
+    let frame = message("observerack")
+    frame.text("function_id", function_id)
+    frame.text("namespace", m.namespace_name ?? DEFAULT_NAMESPACE)
+    frame.text("id", observer_id)
+    frame.raw("revision", "${m.revision}")
+    c.send(frame.finish())
+}
+
+priv fn Client.observer_removed(c: Client, m: Incoming) {
+    let .Some(function_id) = m.function_id else { return }
+    let .Some(id) = m.id else { return }
+    c.shared.with { mut s =>
+        let _ = s.hosted.modify(function_id, { mut hosted => let _ = hosted.observers.remove(id) })
+    }
+}
+
+priv fn Client.observer_changed(c: Client, m: Incoming) needs { std.sys.Stdio } {
+    let .Some(id) = m.id else { return }
+    let .Some(state) = m.state else { return }
+    let why = m.reason.clone() ?? m.failure.clone() ?? ErrorBody { code: "", message: "" }
+    // The engine forgets the observers of a worker that stays away for long.
+    let was_away = why.code == OBSERVER_DISCONNECTED
+    let final = state == "disposed" || (state == "error" && m.kind == "observeresult")
+    let again: Option<std.bytes.Bytes> = .None
+    let known = c.shared.with { mut s =>
+        s.observers.modify(id, { mut observer =>
+            if state == "disposed" && was_away && !observer.again {
+                observer.again = true
+                observer.state = "pending"
+                again = .Some(observer.frame.clone())
+            } else {
+                observer.state = state.clone()
+                observer.over = final
+            }
+        })
+    }
+    if !known { return }
+    match move again {
+        .Some(frame) => c.send(move frame)
+        .None => if why.code.len() + why.message.len() > 0 { warn("observer $id: ${why.message}") }
+    }
+}
+
+priv fn Client.rejected(c: Client, m: Incoming) needs { std.sys.Stdio } {
+    let code = m.code ?? "REGISTRATION_REJECTED"
+    let holder = m.namespace_name ?? DEFAULT_NAMESPACE
+    warn("registration refused ($code): ${m.function_id ?? ""} in $holder")
+    if code == "WORKER_NAMESPACE_CONFLICT" || m.function_id is .None {
+        c.shared.with { mut s => s.refusal = .Some(code.clone()) }
+    }
+}
+
+/// A random identifier.
+pub fn uuid() -> str needs { std.sys.Random } {
+    let id = (try std.Uuid.v4()).ok()
+    assert id is .Some(_)
+    (id ?? std.Uuid.nil()).text()
+}

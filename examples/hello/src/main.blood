@@ -1,0 +1,28 @@
+/// Greets whoever calls it.
+namespace hello
+
+priv fn serve(client: iii.Client) needs { iii.World } {
+    while client.next_call() is .Some(call) {
+        let body = std.bytes.of_str("{\"hello\":true}")
+        client.answer(call, body.view_of())
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let made: Result<iii.Client, iii.ws.WsError> = try iii.Client.new(iii.Options { url: "ws://127.0.0.1:1", name: "demo", version: "1.0.0" })
+    match move made {
+        .Err(_) => 1
+        .Ok(client) => {
+            client.register(iii.Registration { id: "demo::hello" })
+            provide { std.tasks.PoolTasks, std.sys.Threads.Live } {
+                scope {
+                    let serving = fork { serve(client) }
+                    client.run()
+                    serving.join_ok()
+                }
+            }
+            client.close()
+            0
+        }
+    }
+}

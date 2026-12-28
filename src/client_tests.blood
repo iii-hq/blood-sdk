@@ -1,0 +1,307 @@
+namespace iii
+
+/// The engine's side of one connection, enough of it to test the client.
+struct FakeEngine {
+    fd: std.os.Fd
+    got: std.bytes.Bytes
+}
+
+fn accept_engine(listener: std.os.Fd) -> FakeEngine needs { std.sys.Net } fails { std.sys.IoError } {
+    let e = FakeEngine { fd: std.sys.Net.accept(listener)?, got: std.bytes.Bytes.new() }
+    let greeted: Option<()> = try e.greet()
+    if greeted is .None {
+        e.close()
+        fail std.sys.io(.Invalid, "handshake")
+    }
+    e
+}
+
+priv fn FakeEngine.greet(mut e: FakeEngine) needs { std.sys.Net } fails { std.sys.IoError, std.NotFound } {
+    let end = e.got.len()
+    loop {
+        end = std.bytes.find(e.got, 0, e.got.len(), b"\r\n\r\n")
+        if end < e.got.len() { break }
+        e.need(e.got.len() + 1)?
+    }
+    let head = std.text.from_utf8_lossy(e.got.view_range(0, end))
+    let key_at = head.find("Sec-WebSocket-Key: ")? + 19
+    let digest: [u8; 20] = std.crypto.sha1("${head[key_at..key_at + 24]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    e.got.consume(end + 4)
+    std.sys.Net.send(e.fd, "HTTP/1.1 101 Switching Protocols\r\nsec-websocket-accept: ${std.enc.base64_str(digest, .Standard)}\r\n\r\n")?
+}
+
+fn FakeEngine.need(mut e: FakeEngine, n: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while e.got.len() < n {
+        if std.sys.Net.recv(e.fd, mut e.got)? == 0 { fail std.sys.io(.UnexpectedEof, "") }
+    }
+}
+
+/// The next text message, its fragments joined.
+fn FakeEngine.receive(mut e: FakeEngine) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let whole = std.bytes.Bytes.new()
+    loop {
+        e.need(2)?
+        let first = e.got.byte(0)
+        let length = (e.got.byte(1) & 0x7F).to_u64()
+        let head: u64 = 2
+        if length == 126 {
+            e.need(4)?
+            length = std.bytes.load_u16_be(e.got, 2).to_u64()
+            head = 4
+        } else if length == 127 {
+            e.need(10)?
+            length = std.bytes.load_u64_be(e.got, 2)
+            head = 10
+        }
+        e.need(head + 4 + length)?
+        if (first & 0x0F) < 8 {
+            for i in 0..length { whole.push_byte(e.got.byte(head + 4 + i) ^ e.got.byte(head + i % 4)) }
+        }
+        e.got.consume(head + 4 + length)
+        if (first & 0x0F) < 8 && (first & 0x80) != 0 { return text_of(move whole) }
+    }
+}
+
+/// Waits for a message that holds `part`.
+fn FakeEngine.until(mut e: FakeEngine, part: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let text = e.receive()?
+        if text.contains(part) { return text }
+    }
+}
+
+fn FakeEngine.frame(e: FakeEngine, first: u8, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    }
+    out.push_bytes(payload)
+    std.sys.Net.send(e.fd, out)?
+}
+
+fn FakeEngine.say(e: FakeEngine, text: str) needs { std.sys.Net } fails { std.sys.IoError } { e.frame(0x81, text)? }
+
+fn FakeEngine.close(move e: FakeEngine) needs { std.sys.Net } {
+    let FakeEngine { fd, got: _ } = e
+    iii.ws.close_fd(move fd)
+}
+
+fn listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port: Option<u16> = try std.sys.Net.local_port(listener)
+    (listener, port ?? 0)
+}
+
+fn test_client(port: u16, telemetry: bool) -> Client needs { iii.World, std.sys.Env } fails { iii.ws.WsError } {
+    // One connection only, unless the test is about `/otel`.
+    let settings = iii.otel.Settings { enabled: telemetry, ..iii.otel.Settings.read("tester", VERSION, "i-1") }
+    Client.new_with(Options { url: "ws://127.0.0.1:$port", name: "tester", version: "1.0.0" }, settings)?
+}
+
+fn echo(c: Client, call: Call) needs { iii.World } {
+    if call.function_id == "demo::echo" {
+        c.answer(call, value_text(call.data))
+        return
+    }
+    // demo::relay asks the engine for a value and passes it on.
+    let asked: Result<std.json.Value, CallError> = try c.call(Request { function_id: "other::ask", data: "{\"n\":1}", timeout_ns: 500 * MS }, call.origin())
+    match asked {
+        .Ok(value) => c.answer(call, value_text(value))
+        .Err(e) => c.refuse(call, ErrorBody { code: "ASKED", message: e.message() })
+    }
+}
+
+fn serve_calls(c: Client) needs { iii.World } {
+    while c.next_call() is .Some(call) { echo(c, call) }
+}
+
+fn work(c: Client) needs { iii.World, std.tasks.Tasks } {
+    scope {
+        let first = fork { serve_calls(c) }
+        let second = fork { serve_calls(c) }
+        c.run()
+        first.join_ok()
+        second.join_ok()
+    }
+}
+
+const WELCOME: str = r#"{"type":"workerregistered","worker_id":"w-1","reattach_token":"t","features":["observe.v1","observe.v2"]}"#
+
+/// The engine's side of a worker's life, over two connections.
+fn whole_life(c: Client, listener: std.os.Fd) needs { iii.World } fails { std.sys.IoError, std.NotFound } {
+    let engine = accept_engine(listener)?
+    defer engine.close()
+    assert engine.receive()? == r#"{"type":"registerfunction","id":"demo::echo","metadata":{"title":"Echo"}}"#
+    let hello = engine.receive()?
+    assert hello.contains("engine::workers::register")
+    assert hello.contains("\"name\":\"tester\"")
+    assert !hello.contains("invocation_id")
+
+    // A private function and the observers wait for what the engine speaks.
+    engine.say(WELCOME)?
+    assert engine.receive()?.contains("\"private\":true")
+    assert engine.receive()?.starts_with("{\"type\":\"observe\"")
+
+    engine.say(r#"{"type":"functionregistered","id":"demo::echo","namespace":"default","revision":3,"observers":[{"id":"o-1"}]}"#)?
+    assert engine.receive()? == r#"{"type":"observerack","function_id":"demo::echo","namespace":"default","id":"o-1","revision":3}"#
+    assert c.is_observed("demo::echo")
+    engine.say(r#"{"type":"observerremoved","function_id":"demo::echo","id":"o-1"}"#)?
+
+    // Fragments, with a ping between them.
+    engine.frame(0x01, r#"{"type":"invokefunction","invocation_id":"i-1","function_id":"demo::echo","#)?
+    engine.frame(0x89, "hi")?
+    engine.frame(0x80, r#""data":{"a":[1,1.50,null],"b":1,"b":2}}"#)?
+    assert engine.until("i-1")?.contains(r#""result":{"a":[1,1.50,null],"b":2}"#)
+    assert !c.is_observed("demo::echo")
+
+    engine.say(r#"{"type":"invokefunction","invocation_id":"i-2","function_id":"demo::nope","data":{}}"#)?
+    assert engine.until("i-2")?.contains("function_not_found")
+
+    engine.say(r#"{"type":"invokefunction","invocation_id":"i-3","function_id":"demo::relay","data":{},"caller":{"worker_id":"w-9"}}"#)?
+    let asked = engine.until("other::ask")?
+    assert asked.contains(r#""parent":{"worker_id":"w-9"}"#)
+    let id_at = asked.find("\"invocation_id\":\"")? + 17
+    engine.say("{\"type\":\"invocationresult\",\"invocation_id\":\"${asked[id_at..id_at + 36]}\",\"result\":42}")?
+    assert engine.until("i-3")?.contains("\"result\":42")
+
+    // Nobody answers this one: the caller gets the timeout.
+    engine.say(r#"{"type":"invokefunction","invocation_id":"i-4","function_id":"demo::relay","data":{}}"#)?
+    assert engine.until("ASKED")?.contains("invocation timed out")
+
+    engine.frame(0x88, "")?
+    let again = accept_engine(listener)?
+    defer again.close()
+    assert again.receive()? == r#"{"type":"reattach","previous_worker_id":"w-1","reattach_token":"t"}"#
+    assert again.receive()?.contains("demo::echo")
+
+    // The engine forgot the observer meanwhile: it is placed again, once.
+    again.say(WELCOME)?
+    let replayed = again.until("{\"type\":\"observe\"")?
+    let at = replayed.find("\"id\":\"")? + 6
+    let observer = replayed[at..at + 36].clone()
+    let gone = "{\"type\":\"observeresult\",\"id\":\"$observer\",\"state\":\"disposed\",\"error\":{\"code\":\"OBSERVER_DISCONNECTED\",\"message\":\"away\"}}"
+    again.say(gone)?
+    assert again.receive()? == replayed
+    assert c.observer_state(observer) == .Some("pending")
+    again.say(gone)?
+    c.register(Registration { id: "demo::late" })
+    assert again.receive()?.contains("demo::late")
+    c.unregister("demo::late")
+    assert again.receive()? == r#"{"type":"unregisterfunction","id":"demo::late"}"#
+}
+
+fn come_late(port: u16) needs { iii.World } fails { std.sys.IoError } {
+    std.time.sleep(std.time.Duration { ns: 200_000_000 })
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer iii.ws.close_fd(move listener)
+    let engine = accept_engine(listener)?
+    defer engine.close()
+    assert engine.receive()?.contains("engine::workers::register")
+}
+
+fn hear_spans(mut engine: FakeEngine) needs { iii.World } fails { std.sys.IoError } {
+    let started = engine.receive()?
+    assert started.starts_with("OTLP{\"resourceSpans\":")
+    assert started.contains("\"parentSpanId\":\"00f067aa0ba902b7\"")
+    assert started.contains("\"endTimeUnixNano\":\"0\"")
+    let ended = engine.until("exception.message")?
+    assert ended.contains("\"status\":{\"code\":2,\"message\":\"no\"}")
+    assert ended.contains("{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}")
+    assert ended.contains("remote error (NOPE): no")
+}
+
+test "a worker registers, answers, calls, and says it all again after a reconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = listen()?
+        defer iii.ws.close_fd(move listener)
+        let c = test_client(port, false)?
+        defer c.close()
+        c.register(Registration { id: "demo::echo", metadata: .Some("{\"title\":\"Echo\"}") })
+        c.register(Registration { id: "demo::relay", hidden: true })
+        let _ = c.observe(Observation { source: "x::changed", target: "demo::echo" })
+        scope {
+            let worker = fork { work(c) }
+            let done: Option<()> = try whole_life(c, listener)
+            c.stop()
+            worker.join_ok()
+            assert done is .Some(_)
+        }
+    }
+}
+
+test "a worker waits for an engine that is not there yet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (first, port) = listen()?
+        iii.ws.close_fd(move first)
+        let c = test_client(port, false)?
+        defer c.close()
+        scope {
+            let worker = fork { work(c) }
+            let done: Option<()> = try come_late(port)
+            c.stop()
+            worker.join_ok()
+            assert done is .Some(_)
+        }
+    }
+}
+
+test "a call is a span: the engine hears of its start, its end and its error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = listen()?
+        defer iii.ws.close_fd(move listener)
+        let c = test_client(port, true)?
+        defer c.close()
+        assert c.telemetry_endpoint.path == "/otel"
+        let call = Call {
+            function_id: "demo::echo"
+            invocation_id: .None
+            data: .Null
+            caller: .None
+            activation: .None
+            observe_depth: 0
+            traceparent: .Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            baggage: .Some("k=v")
+            span: .None
+        }
+        trace_call(mut call, c.telemetry)
+        c.refuse(call, ErrorBody { code: "NOPE", message: "no" })
+        scope {
+            let sender = fork { c.telemetry.run(c.telemetry_endpoint, c.headers) }
+            let accepted: Option<FakeEngine> = try accept_engine(listener)
+            let heard = false
+            if move accepted is .Some(engine) {
+                let done: Option<()> = try hear_spans(mut engine)
+                // What is recorded while the worker stops goes out at the end.
+                c.telemetry.stop()
+                let last = sender.join_ok()
+                let _ = c.telemetry.log(.Info, "bye", .None, .None)
+                c.telemetry.finish(move last)
+                let bye: Option<str> = try engine.receive()
+                heard = done is .Some(_) && (bye ?? "").starts_with("LOGS")
+                engine.close()
+            } else {
+                c.telemetry.stop()
+                c.telemetry.finish(sender.join_ok())
+            }
+            assert heard
+        }
+    }
+}
+
+test "an endpoint is read from its URL" {
+    let e = iii.ws.Endpoint.parse("ws://localhost:49134/a?b=1")?
+    assert e.name == "localhost"
+    assert e.port == 49134
+    assert e.path == "/a?b=1"
+    let s = iii.ws.Endpoint.parse("wss://[::1]")?
+    assert s.secure
+    assert s.name == "::1"
+    assert s.port == 443
+    assert telemetry_path("/") == "/otel"
+    assert telemetry_path("/x/otel?a=1") == "/x/otel?a=1"
+    assert telemetry_path("/x?a=1") == "/x/otel?a=1"
+}

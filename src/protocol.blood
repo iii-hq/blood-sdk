@@ -1,0 +1,275 @@
+/// The messages between a worker and the engine.
+namespace iii
+
+/// What this SDK can do on the wire, as `engine::workers::register` tells the engine.
+/// `local-dispatch.v1` is left out on purpose: every call goes through the engine, so there is
+/// nothing to report back.
+const FEATURES: str = r#"["observe.v1","observe.v2","observe.capture","large-messages.v1"]"#
+
+const FEATURE_OBSERVE_V1: str = "observe.v1"
+const FEATURE_OBSERVE_V2: str = "observe.v2"
+
+/// Why the engine disposed the observers of a worker that was away for too long.
+const OBSERVER_DISCONNECTED: str = "OBSERVER_DISCONNECTED"
+
+/// Who made an invocation. The engine stamps the worker; the calling SDK says which function it was
+/// running.
+@derive(Eq, Default)
+pub struct Caller {
+    pub worker_id: Option<str> = .None
+    pub worker_name: Option<str> = .None
+    pub function_id: Option<str> = .None
+    pub invocation_id: Option<str> = .None
+}
+
+/// Set on an invocation an observer caused.
+pub struct Activation {
+    pub observer_id: str
+    pub activation_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ErrorBody {
+    pub code: str
+    pub message: str
+    pub stacktrace: Option<str> = .None
+}
+
+/// Every message the engine sends, as one flat record: `kind` says which fields it has.
+@derive(Default)
+struct Incoming {
+    kind: str = ""
+    invocation_id: Option<str> = .None
+    function_id: Option<str> = .None
+    data: std.json.Value = .Null
+    caller: Option<Caller> = .None
+    activation: Option<Activation> = .None
+    observe_depth: u64 = 0
+    traceparent: Option<str> = .None
+    baggage: Option<str> = .None
+    result: std.json.Value = .Null
+    failure: Option<ErrorBody> = .None
+    worker_id: Option<str> = .None
+    reattach_token: Option<str> = .None
+    features: Vec<str> = []
+    id: Option<str> = .None
+    namespace_name: Option<str> = .None
+    revision: u64 = 0
+    observers: Option<Vec<str>> = .None
+    observer: Option<str> = .None
+    state: Option<str> = .None
+    code: Option<str> = .None
+    reason: Option<ErrorBody> = .None
+}
+
+/// Reads a message in one pass over its bytes.
+priv fn read_incoming(bytes: [u8]) -> Incoming fails { std.json.Bad } {
+    let m = Incoming {}
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    loop {
+        let field = read_key(mut p)?
+        if field == 0 { return m }
+        match field {
+            K_TYPE => m.kind = p.read_str()?
+            K_INVOCATION_ID => m.invocation_id = read_text(mut p)?
+            K_FUNCTION_ID => m.function_id = read_text(mut p)?
+            K_DATA => m.data = once_each(p.decode<std.json.Value>()?)
+            K_CALLER => m.caller = read_caller(mut p)?
+            K_ACTIVATION => m.activation = read_activation(mut p)?
+            K_OBSERVE_DEPTH => m.observe_depth = read_count(mut p)?
+            K_TRACEPARENT => m.traceparent = read_text(mut p)?
+            K_BAGGAGE => m.baggage = read_text(mut p)?
+            K_RESULT => m.result = once_each(p.decode<std.json.Value>()?)
+            K_ERROR => m.failure = read_error(mut p)?
+            K_WORKER_ID => m.worker_id = read_text(mut p)?
+            K_REATTACH_TOKEN => m.reattach_token = read_text(mut p)?
+            K_FEATURES => m.features = read_texts(mut p)?
+            K_ID => m.id = read_text(mut p)?
+            K_NAMESPACE => m.namespace_name = read_text(mut p)?
+            K_REVISION => m.revision = read_count(mut p)?
+            K_OBSERVERS => m.observers = read_ids(mut p)?
+            K_OBSERVER => m.observer = read_id(mut p)?
+            K_STATE => m.state = read_text(mut p)?
+            K_CODE => m.code = read_text(mut p)?
+            K_REASON => m.reason = read_error(mut p)?
+            _ => p.skip_value()?
+        }
+    }
+}
+
+const K_TYPE: u8 = 1
+const K_INVOCATION_ID: u8 = 2
+const K_FUNCTION_ID: u8 = 3
+const K_DATA: u8 = 4
+const K_CALLER: u8 = 5
+const K_ACTIVATION: u8 = 6
+const K_OBSERVE_DEPTH: u8 = 7
+const K_TRACEPARENT: u8 = 8
+const K_BAGGAGE: u8 = 9
+const K_RESULT: u8 = 10
+const K_ERROR: u8 = 11
+const K_WORKER_ID: u8 = 12
+const K_REATTACH_TOKEN: u8 = 13
+const K_FEATURES: u8 = 14
+const K_ID: u8 = 15
+const K_NAMESPACE: u8 = 16
+const K_REVISION: u8 = 17
+const K_OBSERVERS: u8 = 18
+const K_OBSERVER: u8 = 19
+const K_STATE: u8 = 20
+const K_CODE: u8 = 21
+const K_REASON: u8 = 22
+const K_WORKER_NAME: u8 = 23
+const K_OBSERVER_ID: u8 = 24
+const K_ACTIVATION_ID: u8 = 25
+const K_MESSAGE: u8 = 26
+const K_STACKTRACE: u8 = 27
+const K_OTHER: u8 = 28
+
+const NAMES: [str; 27] = [
+    "type", "invocation_id", "function_id", "data", "caller", "activation", "observe_depth",
+    "traceparent", "baggage", "result", "error", "worker_id", "reattach_token", "features", "id",
+    "namespace", "revision", "observers", "observer", "state", "code", "reason", "worker_name",
+    "observer_id", "activation_id", "message", "stacktrace",
+]
+
+/// Which field comes next, as its place in [[NAMES]] counted from 1; 0 at the end of the object.
+priv fn read_key(mut p: std.json.Pull) -> u8 fails { std.json.Bad } {
+    let .Some(key) = p.next_field_key()? else { return 0 }
+    for i in 0..NAMES.len() {
+        if std.bytes.eq(key, NAMES[i]) { return i.to_u8() + 1 }
+    }
+    K_OTHER
+}
+
+/// Whether a `null` came, which is then read.
+priv fn at_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return true
+    }
+    false
+}
+
+priv fn read_text(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if at_null(mut p)? { .None } else { .Some(p.read_str()?) }
+}
+
+priv fn read_count(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    if at_null(mut p)? { 0 } else { p.read_u64()? }
+}
+
+priv fn read_texts(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if at_null(mut p)? { return out }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { out.push(p.read_str()?) }
+    out
+}
+
+/// The `id` of an object.
+priv fn read_id(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if at_null(mut p)? { return .None }
+    let id: Option<str> = .None
+    p.enter_object()?
+    loop {
+        match read_key(mut p)? {
+            0 => return id
+            K_ID => id = read_text(mut p)?
+            _ => p.skip_value()?
+        }
+    }
+}
+
+priv fn read_ids(mut p: std.json.Pull) -> Option<Vec<str>> fails { std.json.Bad } {
+    if at_null(mut p)? { return .None }
+    let out: Vec<str> = []
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        if move read_id(mut p)? is .Some(id) { out.push(move id) }
+    }
+    .Some(out)
+}
+
+priv fn read_caller(mut p: std.json.Pull) -> Option<Caller> fails { std.json.Bad } {
+    if at_null(mut p)? { return .None }
+    let c = Caller {}
+    p.enter_object()?
+    loop {
+        match read_key(mut p)? {
+            0 => return .Some(c)
+            K_WORKER_ID => c.worker_id = read_text(mut p)?
+            K_WORKER_NAME => c.worker_name = read_text(mut p)?
+            K_FUNCTION_ID => c.function_id = read_text(mut p)?
+            K_INVOCATION_ID => c.invocation_id = read_text(mut p)?
+            _ => p.skip_value()?
+        }
+    }
+}
+
+priv fn read_activation(mut p: std.json.Pull) -> Option<Activation> fails { std.json.Bad } {
+    if at_null(mut p)? { return .None }
+    let a = Activation { observer_id: "" }
+    p.enter_object()?
+    loop {
+        match read_key(mut p)? {
+            0 => return .Some(a)
+            K_OBSERVER_ID => a.observer_id = p.read_str()?
+            K_ACTIVATION_ID => a.activation_id = read_text(mut p)?
+            _ => p.skip_value()?
+        }
+    }
+}
+
+priv fn read_error(mut p: std.json.Pull) -> Option<ErrorBody> fails { std.json.Bad } {
+    if at_null(mut p)? { return .None }
+    let e = ErrorBody { code: "", message: "" }
+    p.enter_object()?
+    loop {
+        match read_key(mut p)? {
+            0 => return .Some(e)
+            K_CODE => e.code = p.read_str()?
+            K_MESSAGE => e.message = p.read_str()?
+            K_STACKTRACE => e.stacktrace = read_text(mut p)?
+            _ => p.skip_value()?
+        }
+    }
+}
+
+/// A JSON object written one member at a time, so that a payload that is JSON text already goes in
+/// as it is.
+struct Members { out: std.bytes.Bytes }
+
+fn Members.new() -> Members {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    Members { out }
+}
+
+fn Members.key(mut m: Members, key: str) {
+    if m.out.len() > 1 { m.out.push_byte(',') }
+    m.out.push_byte('"')
+    m.out.push_str(key)
+    m.out.push_str("\":")
+}
+
+fn Members.raw(mut m: Members, key: str, json: [u8]) {
+    m.key(key)
+    m.out.push_bytes(json)
+}
+
+fn Members.text(mut m: Members, key: str, value: str) {
+    m.key(key)
+    std.json.push_str(mut m.out, value)
+}
+
+fn Members.text_if(mut m: Members, key: str, value: Option<str>) {
+    if value is .Some(text) { m.text(key, text) }
+}
+
+fn Members.finish(move m: Members) -> std.bytes.Bytes {
+    let Members { out } = m
+    out.push_byte('}')
+    out
+}
