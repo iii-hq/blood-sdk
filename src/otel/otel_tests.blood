@@ -103,3 +103,43 @@ test "large spans go out in batches of about a megabyte, and what waits is bound
         assert most < BATCH_BYTES + 1_000
     }
 }
+
+fn url_told(url: str) -> str {
+    let u = UrlParts.of(url)
+    "${u.scheme} ${u.host} ${u.port ?? 0} ${u.path} ${u.query ?? "-"}"
+}
+
+test "a URL has its parts" {
+    assert url_told("https://a.test/x/y?q=1#z") == "https a.test 0 /x/y q=1"
+    assert url_told("http://me:secret@a.test:81") == "http a.test 81 / -"
+    assert url_told("http://[::1]:8080/?a") == "http [::1] 8080 / a"
+    assert url_told("http://[::1]/b") == "http [::1] 0 /b -"
+}
+
+test "an HTTP request is a span" {
+    provide { std.sys.Host } {
+        let t = Telemetry.new(Settings { enabled: true, ..Settings.read("svc", "1.2.3", "i-1") })
+        defer t.close()
+        let parent = SpanContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        let sent = t.start_request("GET", "https://a.test:444/x?q=1", [("Accept", "text/plain"), ("Authorization", "Bearer secret")], parent)
+        assert sent.traceparent() is .Some(header) && header.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-") && !header.contains("00f067aa0ba902b7")
+        t.end_request(move sent, 404, [("Content-Length", "12"), ("Content-Type", "text/html")])
+        t.fail_request(t.start_request("POST", "http://a.test", [], .None), "refused")
+        let all = t.waiting.with { mut w =>
+            let _ = w.batch(t.settings, iii.ws.now_ns(), true)
+            w.take()
+        }
+        let told = std.text.join([m.body.clone() for m in all], "\n")
+        assert !told.contains("secret")
+        for part in [
+            "\"name\":\"GET /x\"", "\"name\":\"POST /\"", "\"parentSpanId\":\"00f067aa0ba902b7\"",
+            r#"{"key":"server.port","value":{"intValue":444}}"#, r#"{"key":"url.query","value":{"stringValue":"q=1"}}"#,
+            r#"{"key":"http.request.header.accept","value":{"stringValue":"text/plain"}}"#,
+            r#"{"key":"http.response.status_code","value":{"intValue":404}}"#,
+            r#"{"key":"http.response.body.size","value":{"intValue":12}}"#,
+            r#""status":{"code":2,"message":"refused"}"#,
+        ] {
+            assert told.contains(part)
+        }
+    }
+}
