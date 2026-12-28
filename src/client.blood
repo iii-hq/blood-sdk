@@ -14,12 +14,15 @@
 ///         }
 ///     }
 ///
-///     provide { iii.World, std.tasks.PoolTasks, iii.NoHooks, Hello } {
-///         let worker = iii.Worker.new(options)?
+///     pub fn main() needs { std.sys.Host } {
+///         let worker = iii.Worker.new(iii.Options { url, name: "hello", version: "1.0.0" }) ...
 ///         worker.register(iii.Registration { id: "demo::hello" })
-///         worker.run()?
+///         provide { std.tasks.PoolTasks, iii.NoHooks, Hello } { worker.run_until_signal() ... }
 ///         worker.close()
 ///     }
+///
+/// `examples/hello` is the whole of it. The functions run in many threads: what they share comes to
+/// the layer in a `std.sync.Shared<Mutex<T>>`.
 ///
 /// Under it is the [[Client]], which registers, calls and observes, and keeps the connection. A
 /// program that wants to answer calls in its own way, or only makes some, takes it alone: it forks
