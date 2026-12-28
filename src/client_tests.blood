@@ -39,7 +39,7 @@ fn echo_call(c: Client, call: Call) needs { iii.World } {
         return
     }
     // It asks the engine for a value and passes it on.
-    let asked: Result<std.json.Value, CallError> = try c.call(Request { function_id: "other::ask", data: "{\"n\":1}", timeout_ns: 500 * MS }, .Some(call))
+    let asked: Result<std.json.Value, CallError> = try c.call(Request { function_id: "other::ask", data: "{\"n\":1}", timeout: std.time.millis(500) }, .Some(call))
     match asked {
         .Ok(value) => c.answer(call, value_text(value))
         .Err(e) => c.refuse(call, ErrorBody.new("ASKED", e.message()))
@@ -121,7 +121,7 @@ fn speak_little(c: Client, door: iii.fake.Door, id: str) needs { iii.World } fai
     defer engine.hang_up()
     let _ = engine.welcome([])?
     assert engine.receive()? == r#"{"type":"registerfunction","id":"demo::plain"}"#
-    let ready: Result<(), ErrorBody> = try c.observer_ready(id, 1_000 * MS)
+    let ready: Result<(), ErrorBody> = try c.observer_ready(id, std.time.millis(1_000))
     assert ready is .Err(why) && why.code == UNSUPPORTED
     let asked: Result<std.json.Value, CallError> = try c.call(Request { function_id: "demo::bound", data: "{}" }, .None)
     assert asked is .Err(e) && e.code() == .Some(UNSUPPORTED)
@@ -213,7 +213,7 @@ test "a call given up before there is a connection is never made" {
         defer door.close()
         let c = test_client(door.url(), false, .None)?
         defer c.close()
-        let late: Result<std.json.Value, CallError> = try c.call(Request { function_id: "a::late", data: "{}", timeout_ns: 50 * MS }, .None)
+        let late: Result<std.json.Value, CallError> = try c.call(Request { function_id: "a::late", data: "{}", timeout: std.time.millis(50) }, .None)
         assert late is .Err(e) && e.code() == .Some("TIMEOUT")
         c.call_void(Request { function_id: "a::void", data: "{}" }, .None)
         scope {
@@ -335,7 +335,7 @@ fn live_and_die(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tas
     // Without `observe.capture` the engine reads `on`.
     assert engine.receive()? == r#"{"type":"observe","id":"mine","source":{"function_id":"a::b","namespace":"team","capture":["output","error"],"on":"complete"},"target":{"function_id":"engine::log","namespace":"else"},"max_fires":1,"expires_in_ms":2000,"max_in_flight":3}"#
     engine.send(r#"{"type":"observeresult","id":"mine","state":"active","warnings":["odd"]}"#)?
-    let active: Result<(), ErrorBody> = try c.observer_ready("mine", 5_000 * MS)
+    let active: Result<(), ErrorBody> = try c.observer_ready("mine", std.time.millis(5_000))
     assert active is .Ok(_)
     engine.send(r#"{"type":"observerstatechanged","id":"mine","state":"suspended","fires":4,"reason":{"code":"C","message":"m"}}"#)?
     while c.observer_state("mine") != .Some("suspended") { nap(1) }
@@ -346,7 +346,7 @@ fn live_and_die(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tas
         assert heard is .Ok(_)
         disposing.join_ok()
     }
-    let gone: Result<(), ErrorBody> = try c.observer_ready("mine", 1_000 * MS)
+    let gone: Result<(), ErrorBody> = try c.observer_ready("mine", std.time.millis(1_000))
     assert gone is .Err(why) && why.message == "asked"
 
     // The id is free again.
@@ -354,7 +354,7 @@ fn live_and_die(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tas
     assert again is .Ok(_)
     assert engine.receive()?.starts_with("{\"type\":\"observe\"")
     engine.send(r#"{"type":"observeresult","id":"mine","state":"error","error":{"code":"NO","message":"never"}}"#)?
-    let refused: Result<(), ErrorBody> = try c.observer_ready("mine", 5_000 * MS)
+    let refused: Result<(), ErrorBody> = try c.observer_ready("mine", std.time.millis(5_000))
     assert refused is .Err(why) && why.code == "NO"
 }
 
@@ -598,4 +598,22 @@ test "an endpoint is read from its URL" {
     assert telemetry_path("/") == "/otel"
     assert telemetry_path("/x/otel?a=1") == "/x/otel?a=1"
     assert telemetry_path("/x?a=1") == "/x/otel?a=1"
+}
+
+@derive(std.Json)
+struct Wanted { n: u64, place: Option<Somewhere> = .None }
+
+@derive(std.Json)
+struct Somewhere { name: str }
+
+fn refusal_of(data: str) -> str {
+    let read: Result<Wanted, ErrorBody> = try Call.of("a::b", parsed(data)).input<Wanted>()
+    if read is .Err(why) { why.message.clone() } else { "taken" }
+}
+
+test "a payload that is not what the function takes says so in words" {
+    assert refusal_of("{\"n\":1}") == "taken"
+    assert refusal_of("{}") == "invalid payload for a::b: missing field `n`"
+    assert refusal_of("{\"n\":1,\"place\":{}}") == "invalid payload for a::b: missing field `name`"
+    assert refusal_of("{\"n\":\"x\"}") == "invalid payload for a::b: field `n`: expected u64, found Str at byte 5"
 }

@@ -172,7 +172,7 @@ fn Client.receive(c: Client, bytes: [u8]) -> Event needs { iii.World } {
     let m: Incoming = match move read {
         .Ok(message) => message
         .Err(e) => {
-            warn("a message that can't be read: $e")
+            warn("a message that can't be read: ${json_error(e)}")
             return .Nothing
         }
     }

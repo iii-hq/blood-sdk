@@ -36,7 +36,10 @@ pub bundle World = {
 const MS: u64 = 1_000_000
 
 /// How long a call waits for its answer when it doesn't say.
-pub const DEFAULT_TIMEOUT: u64 = 30_000 * MS
+pub const DEFAULT_TIMEOUT: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
+/// The time, of [[iii.ws.now_ns]], at which `d` is over.
+fn end_of(d: std.time.Duration) -> u64 { iii.ws.now_ns() + std.num.max(d.ns, 0).to_u64() }
 
 /// This package's version, as telemetry names it.
 const VERSION: str = "0.1.0"
@@ -171,7 +174,7 @@ pub fn Call.input<T: std.Json>(call: Call) -> T fails { ErrorBody } {
     let got: Result<T, std.json.Bad> = try std.json.decode<T>(value_text(call.data))
     match move got {
         .Ok(input) => input
-        .Err(e) => fail ErrorBody.failed("invalid payload for ${call.function_id}: $e")
+        .Err(e) => fail ErrorBody.failed("invalid payload for ${call.function_id}: ${json_error(e)}")
     }
 }
 

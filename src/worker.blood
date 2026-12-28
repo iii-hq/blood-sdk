@@ -19,6 +19,9 @@ const STATS_EVERY: u64 = 10_000 * MS
 /// The threads left for the connection, the worker's own tasks and those of its functions.
 const SPARE_THREADS: u64 = 32
 
+/// How soon the task that waits for a signal sees that the worker stopped without one.
+const SIGNAL_POLL: u64 = 500 * MS
+
 /// How long a worker takes for things; a test has less time.
 struct Pace {
     hooks: std.time.Duration = HOOK_TIMEOUT
@@ -393,6 +396,38 @@ pub fn Worker.run(w: Worker) needs { iii.World, std.tasks.Tasks, Functions, Hook
     if w.client.refusal() is .Some(rejection) { fail rejection.clone() }
 }
 
+/// [[Worker.run]] until the process is told to end, by SIGINT or SIGTERM. It is for the task that
+/// runs `main`.
+pub fn Worker.run_until_signal(w: Worker) needs { iii.World, std.sys.Signals, std.tasks.Tasks, Functions, Hooks } fails { Rejection } {
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term])
+    let .Ok(signals) = move opened else {
+        warn("can't hear the signals that stop a worker")
+        w.run()?
+        return
+    }
+    let ends = std.sys.Signals.poll_fd(signals)
+    let ended: Result<(), Rejection> = scope {
+        let ending = fork { w.client.stop_on(ends) }
+        let ran: Result<(), Rejection> = try w.run()
+        ending.join_ok()
+        ran
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    ended?
+}
+
+/// Stops the client when `signals` has something to say.
+priv fn Client.stop_on(c: Client, signals: Option<std.os.BorrowedFd>) needs { iii.World } {
+    let .Some(fd) = signals else { return }
+    let opened: Result<iii.ws.Waiter, iii.ws.WsError> = try iii.ws.Waiter.open(fd, .Readable)
+    let .Ok(waiter) = move opened else { return }
+    while !c.is_stopping() {
+        let outcome: Result<iii.ws.WaitEnd, iii.ws.WsError> = try waiter.wait(iii.ws.now_ns() + SIGNAL_POLL)
+        if !(outcome is .Ok(.Late)) { c.stop() }
+    }
+    waiter.close()
+}
+
 /// Runs the jobs, with as many servers as there were ever jobs at once, until the last one ends.
 priv fn Worker.run_jobs(w: Worker) needs { iii.World, std.tasks.Tasks, Functions, Hooks } {
     let threads = w.pace.threads ?? std.tasks.Tasks.carrier_limit()
@@ -725,7 +760,7 @@ pub fn Worker.ask(w: Worker, request: Request, from: Option<view Call>) -> Asked
     if w.client.turned_down() is .Some(why) { fail why }
     w.client.send_streams(request.data)?
     let call = w.local_call(request, from)?
-    let deadline = iii.ws.now_ns() + request.timeout_ns
+    let deadline = end_of(request.timeout)
     let id = call.run_id.clone()
     let depth = call.depth
     let waits = request.action != .Void
@@ -764,7 +799,7 @@ fn Worker.is_local(w: Worker, request: Request, space: Option<str>, from: Option
 }
 
 priv fn Worker.local_call(w: Worker, request: Request, from: Option<view Call>) -> Call needs { std.sys.Random } fails { CallError } {
-    let data = try { parse(request.data)? } catch { e => fail .Invalid("the payload of ${request.function_id} is not JSON: $e") }
+    let data = try { parse(request.data)? } catch { e => fail .Invalid("the payload of ${request.function_id} is not JSON: ${json_error(e)}") }
     let caller = Caller { worker_id: w.client.worker_id(), worker_name: .Some(w.client.options.name.clone()) }
     let call = Call { function_id: request.function_id.clone(), data, run_id: uuid(), depth: 1 }
     if given(request.metadata) is .Some(metadata) { call.metadata = parsed(metadata) }

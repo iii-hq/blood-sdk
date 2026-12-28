@@ -54,7 +54,7 @@ priv struct ActionWire {
 pub struct Request {
     pub function_id: str
     pub data: str
-    pub timeout_ns: u64 = DEFAULT_TIMEOUT
+    pub timeout: std.time.Duration = DEFAULT_TIMEOUT
     pub space: Option<str> = .None
     /// For the called function and its observers, beside the payload: JSON text.
     pub metadata: Option<str> = .None
@@ -128,7 +128,7 @@ fn Client.checked(c: Client, request: Request) -> Option<str> fails { CallError 
 }
 
 fn Client.ask_engine(c: Client, request: Request, space: Option<str>, from: Option<view Call>) -> Asked needs { std.sys.Random } fails { CallError } {
-    let deadline = iii.ws.now_ns() + request.timeout_ns
+    let deadline = end_of(request.timeout)
     let way = c.route(request, space, from)?
     // The engine must have taken the limits of the function first.
     if way.waits_for_reply { way = c.await_registration(request, space, from, deadline)? }

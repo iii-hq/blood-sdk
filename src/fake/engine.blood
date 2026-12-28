@@ -14,7 +14,7 @@ namespace iii.fake
 pub const WELCOME: str = r#"{"type":"workerregistered","worker_id":"w-1","reattach_token":"t","features":["observe.v1","observe.v2"]}"#
 
 /// How long the engine waits for a worker, before the test fails.
-const PATIENCE: u64 = 20_000_000_000
+const PATIENCE: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
 
 /// Where the engine listens.
 pub struct Door {
@@ -50,9 +50,9 @@ pub struct Engine {
 /// Takes the next connection and answers its handshake.
 pub fn Door.accept(d: Door) -> Engine needs { iii.World } fails { std.sys.IoError } { d.accept_within(PATIENCE)? }
 
-/// The same, for a connection that may not come: it fails with `TimedOut` after `timeout_ns`.
-pub fn Door.accept_within(d: Door, timeout_ns: u64) -> Engine needs { iii.World } fails { std.sys.IoError } {
-    await_input(d.fd, timeout_ns)?
+/// The same, for a connection that may not come: it fails with `TimedOut` after `timeout`.
+pub fn Door.accept_within(d: Door, timeout: std.time.Duration) -> Engine needs { iii.World } fails { std.sys.IoError } {
+    await_input(d.fd, timeout)?
     let e = Engine { fd: std.sys.Net.accept(d.fd)?, got: std.bytes.Bytes.new(), head: "" }
     let greeted: Result<(), std.sys.IoError> = try e.greet()
     if greeted is .Err(why) {
@@ -62,9 +62,9 @@ pub fn Door.accept_within(d: Door, timeout_ns: u64) -> Engine needs { iii.World 
     e
 }
 
-priv fn await_input(fd: std.os.Fd, timeout_ns: u64) needs { iii.World } fails { std.sys.IoError } {
+priv fn await_input(fd: std.os.Fd, timeout: std.time.Duration) needs { iii.World } fails { std.sys.IoError } {
     let waiter = try { iii.ws.Waiter.open(fd.borrow(), .Readable)? } catch { _ => fail std.sys.io(.Invalid, "waiter") }
-    let ended: Result<iii.ws.WaitEnd, iii.ws.WsError> = try waiter.wait(iii.ws.now_ns() + timeout_ns)
+    let ended: Result<iii.ws.WaitEnd, iii.ws.WsError> = try waiter.wait(iii.end_of(timeout))
     waiter.close()
     if !(ended is .Ok(.Ready)) { fail std.sys.io(.TimedOut, "nothing came") }
 }

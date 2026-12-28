@@ -61,7 +61,7 @@ fn Registration.prepare(r: Registration, found: iii.fx.Interface) -> Prepared fa
     let response = given(r.response_format) ?? found.response_schema(r.id) ?? ""
     let bounded = r.bound is .Some(_)
     if r.bound is .Some(bound) {
-        let value: std.json.Value = try { parse(bound)? } catch { e => fail ErrorBody.failed("the bound of ${r.id} is not JSON: $e") }
+        let value: std.json.Value = try { parse(bound)? } catch { e => fail ErrorBody.failed("the bound of ${r.id} is not JSON: ${json_error(e)}") }
         try { iii.fx.check_bound(value)? } catch { e => fail ErrorBody.failed("the bound of ${r.id} ${e.message}") }
     }
     if request.contains(iii.fx.FUNCTION_REF_MARKER) && iii.fx.marks_function_ref(parsed(request)) { bounded = true }
@@ -145,7 +145,7 @@ struct Placement {
 
 fn Observation.place(o: Observation, id: str, space: Option<str>) -> Placement fails { ErrorBody } {
     if o.filters is .Some(filters) {
-        let value: std.json.Value = try { parse(filters)? } catch { e => fail ErrorBody.new(iii.filter.INVALID_FILTER, "$e") }
+        let value: std.json.Value = try { parse(filters)? } catch { e => fail ErrorBody.new(iii.filter.INVALID_FILTER, json_error(e)) }
         let _ = try { iii.filter.Filter.parse(value)? } catch { e => fail ErrorBody.new(e.code, e.message) }
     }
     check_namespace(o.source_namespace, "Observation.source_namespace")?

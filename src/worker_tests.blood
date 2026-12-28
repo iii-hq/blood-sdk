@@ -324,7 +324,7 @@ fn call_itself(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.s
     assert ask(w, Request { function_id: "n::inner", data: "{\"n\":2}" }) == "{\"n\":2}"
     assert ask(w, quick) == "null"
     assert ask(w, Request { function_id: "n::fails", data: "1" }) == "DECLINED: remote error (DECLINED): declined"
-    assert ask(w, Request { function_id: "n::slow", data: "1", timeout_ns: 50 * MS }) == "TIMEOUT: ${CallError.Timeout.message()}"
+    assert ask(w, Request { function_id: "n::slow", data: "1", timeout: std.time.millis(50) }) == "TIMEOUT: ${CallError.Timeout.message()}"
     assert ask(w, Request { function_id: "n::slow", data: "7" }) == "7"
     // Through the engine: when asked, elsewhere, or for a function that doesn't want it.
     assert ask(w, Request { through_engine: true, ..quick.clone() }) == "null"
@@ -678,6 +678,7 @@ test "a worker hears of its connection and of the observers it placed" {
             assert running.join_ok() is .Err(why) && why.code == "WORKER_NAMESPACE_CONFLICT"
         }
     }
-    let story = notes.story()
-    assert story == "started; connected true; mine active; stopped"
+    // `started` runs beside the rest.
+    assert notes.only(["connected", "mine"]) == "connected true; mine active"
+    assert notes.only(["started", "stopped"]) == "started; stopped"
 }

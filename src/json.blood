@@ -129,3 +129,10 @@ fn parsed(text: str) -> std.json.Value {
     let value: Option<std.json.Value> = (try parse(text)).ok()
     value ?? .Null
 }
+
+/// Why JSON text is not what was asked for, in words.
+pub fn json_error(e: std.json.Bad) -> str {
+    let said = e.format()
+    if said.contains("found Token.Missing") && e.path() is .Some(name) { return "missing field `$name`" }
+    said.replace("found Token.", "found ")
+}

@@ -150,9 +150,9 @@ pub fn Client.observer(c: Client, id: str) -> Option<ObserverStatus> {
     }
 }
 
-/// Waits until an observer is active, for `timeout_ns` at most. The error says why it never will be.
-pub fn Client.observer_ready(c: Client, id: str, timeout_ns: u64) needs { std.sys.Random } fails { ErrorBody } {
-    let deadline = iii.ws.now_ns() + timeout_ns
+/// Waits until an observer is active, for `timeout` at most. The error says why it never will be.
+pub fn Client.observer_ready(c: Client, id: str, timeout: std.time.Duration) needs { std.sys.Random } fails { ErrorBody } {
+    let deadline = end_of(timeout)
     loop {
         let watch = c.watch()
         let status = c.observer(id)

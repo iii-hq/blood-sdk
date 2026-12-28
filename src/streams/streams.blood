@@ -287,7 +287,7 @@ priv fn Input.receive(s: Input, mut open: Option<iii.ws.Socket>) -> Option<Item>
             e => fail .Unreachable(e.message()),
         }
     }
-    let deadline: u64 = if s.timeout is .Some(d) { iii.ws.now_ns() + std.num.max(d.ns, 0).to_u64() } else { NEVER }
+    let deadline: u64 = if s.timeout is .Some(d) { iii.end_of(d) } else { NEVER }
     let got: Result<Option<Item>, StreamError> = try next_item(mut socket, deadline)
     if move std.mem.replace(mut open, .Some(socket)) is .Some(before) { before.close() }
     got?
@@ -356,7 +356,7 @@ pub fn Input.read_all(mut s: Input, limit: u64) -> Vec<u8> needs { iii.World } f
 pub fn Input.message<T: std.Json>(mut s: Input) -> Option<T> needs { iii.World } fails { StreamError } {
     while s.next()? is .Some(item) {
         if item is .Text { text } {
-            let value: T = try { std.json.decode<T>(text)? } catch { e => fail .Invalid("$e") }
+            let value: T = try { std.json.decode<T>(text)? } catch { e => fail .Invalid(iii.json_error(e)) }
             return .Some(value)
         }
     }

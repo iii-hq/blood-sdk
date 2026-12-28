@@ -150,7 +150,7 @@ fn end_streams(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.s
     assert engine.receive()?.contains("{\"write_here\":$WRITE_END}")
     invoke(engine, "w::f", SECOND, "{\"how\":\"fail\",\"out\":$WRITE_END}")?
     assert engine.receive()?.contains("\"code\":\"NO\"")
-    let nobody: Result<iii.fake.Engine, std.sys.IoError> = try door.accept_within(300 * MS)
+    let nobody: Result<iii.fake.Engine, std.sys.IoError> = try door.accept_within(std.time.millis(300))
     match move nobody {
         .Ok(someone) => {
             someone.hang_up()
