@@ -19,6 +19,15 @@ const STATS_EVERY: u64 = 10_000 * MS
 /// The threads left for the connection, the worker's own tasks and those of its functions.
 const SPARE_THREADS: u64 = 32
 
+/// How long a worker takes for things; a test has less time.
+struct Pace {
+    hooks: std.time.Duration = HOOK_TIMEOUT
+    drain: u64 = DRAIN
+    stats: u64 = STATS_EVERY
+    /// The threads there are, in the place of the machine's.
+    threads: Option<u64> = .None
+}
+
 /// What the functions of a worker do. A program has one layer of it, that holds what they share.
 pub service Functions {
     /// Runs the function `call` names and gives its result, as JSON text.
@@ -209,6 +218,7 @@ pub struct Worker {
     reporting: std.sync.Channel<u8>
     /// The results of the functions that answered and go on, by the run.
     early: Mutex<Map<str, str>>
+    pace: Pace
 }
 
 /// Makes a worker with a client of its own; see [[Client.new]] for what the environment says.
@@ -231,12 +241,13 @@ pub fn Worker.new_with(move options: Options, move settings: iii.otel.Settings) 
         idle: std.sync.WaitFlag.new()
         reporting: std.sync.Channel.new(1)
         early: Mutex.new(Map.new<str, str>())
+        pace: Pace {}
     }
 }
 
 /// Lets everything go, once [[Worker.run]] is over.
 pub fn Worker.close(move w: Worker) {
-    let Worker { client, functions, tallies, activity, jobs, more, idle, reporting, early } = w
+    let Worker { client, functions, tallies, activity, jobs, more, idle, reporting, early, pace: _ } = w
     let _ = functions.into_inner()
     let _ = tallies.into_inner()
     let _ = activity.into_inner()
@@ -384,7 +395,7 @@ pub fn Worker.run(w: Worker) needs { iii.World, std.tasks.Tasks, Functions, Hook
 
 /// Runs the jobs, with as many servers as there were ever jobs at once, until the last one ends.
 priv fn Worker.run_jobs(w: Worker) needs { iii.World, std.tasks.Tasks, Functions, Hooks } {
-    let threads = std.tasks.Tasks.carrier_limit()
+    let threads = w.pace.threads ?? std.tasks.Tasks.carrier_limit()
     let limit = if threads > 2 * SPARE_THREADS { threads - SPARE_THREADS } else { std.num.max(threads / 2, 1) }
     w.activity.with { mut a =>
         a.limit = limit
@@ -396,7 +407,7 @@ priv fn Worker.run_jobs(w: Worker) needs { iii.World, std.tasks.Tasks, Functions
         servers.push_linear(fork { w.run_started() })
         let deadline: Option<u64> = .None
         while !w.idle.is_set() {
-            if deadline is .None && w.is_stopping() { deadline = .Some(iii.ws.now_ns() + DRAIN) }
+            if deadline is .None && w.is_stopping() { deadline = .Some(iii.ws.now_ns() + w.pace.drain) }
             let left: u64 = 60_000 * MS
             if deadline is .Some(at) {
                 let now = iii.ws.now_ns()
@@ -742,7 +753,7 @@ pub fn Worker.call_void(w: Worker, request: Request, from: Option<view Call>) ne
 }
 
 /// Whether a call can do without the engine.
-priv fn Worker.is_local(w: Worker, request: Request, space: Option<str>, from: Option<view Call>) -> bool {
+fn Worker.is_local(w: Worker, request: Request, space: Option<str>, from: Option<view Call>) -> bool {
     if request.through_engine || request.observer_id is .Some(_) || request.action is .Enqueue { .. } { return false }
     let deepest = w.activity.with { mut a => a.reserve }
     if from is .Some(call) && (call.fx_context is .Some(_) || call.depth >= deepest) { return false }
@@ -1089,7 +1100,7 @@ priv fn Worker.add(w: Worker, subject: Subject, view: ObserverView, releases: u6
 
 /// Runs the `added` hook; gives why the observer is refused, if so.
 priv fn Worker.ask_added(w: Worker, observer: Observer) -> Option<ErrorBody> needs { std.tasks.Tasks, Hooks } {
-    let asked: Result<Result<(), ErrorBody>, std.tasks.Timeout> = try { with_timeout(HOOK_TIMEOUT) { w.added(observer) } }
+    let asked: Result<Result<(), ErrorBody>, std.tasks.Timeout> = try { with_timeout(w.pace.hooks) { w.added(observer) } }
     match asked {
         .Ok(.Ok(_)) => .None
         .Ok(.Err(why)) => .Some(if why.code == INVOCATION_FAILED { ErrorBody.new(OBSERVE_REJECTED, why.message) } else { why.clone() })
@@ -1105,7 +1116,7 @@ priv fn Worker.added(w: Worker, observer: Observer) -> Result<(), ErrorBody> nee
 
 /// Runs the `removed` hook.
 priv fn Worker.tell_removed(w: Worker, observer: Observer) needs { std.tasks.Tasks, Hooks } {
-    let _: Result<(), std.tasks.Timeout> = try { with_timeout(HOOK_TIMEOUT) { Hooks.removed(w, observer) } }
+    let _: Result<(), std.tasks.Timeout> = try { with_timeout(w.pace.hooks) { Hooks.removed(w, observer) } }
 }
 
 /// Takes an observer off a function; nothing for one it doesn't have.
@@ -1150,7 +1161,7 @@ priv fn Worker.wake_reporter(w: Worker) {
 priv fn Worker.report_loop(w: Worker) {
     // Since when the calls are counted, and when to tell the engine next.
     let since = iii.ws.now_ns()
-    let due = since + STATS_EVERY
+    let due = since + w.pace.stats
     while !w.idle.is_set() {
         let now = iii.ws.now_ns()
         if due > now && w.reporting.recv_timeout(due - now) is .Ok(_) {
@@ -1161,7 +1172,7 @@ priv fn Worker.report_loop(w: Worker) {
         }
         now = iii.ws.now_ns()
         if now < due { continue }
-        due = now + STATS_EVERY
+        due = now + w.pace.stats
         w.client.reports.with { mut r => r.expire(now) }
         if w.send_tallies(now - since) { since = now }
     }

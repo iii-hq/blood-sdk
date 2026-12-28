@@ -45,6 +45,8 @@ pub enum StreamError {
     Unreachable { why: str }
     /// A message that is not what was asked for.
     Invalid { why: str }
+    /// Nothing came in the time there was ([[Input]]'s `timeout`); the stream may go on.
+    Timeout
     /// The task that waited was cancelled; the stream may go on.
     Cancelled
 }
@@ -56,6 +58,7 @@ pub fn StreamError.message(e: StreamError) -> str {
         .InUse { why } => why.clone()
         .Unreachable { why } => "websocket error: $why"
         .Invalid { why } => "serialization error: $why"
+        .Timeout => "the wait on the stream timed out"
         .Cancelled => "the wait on the stream was cancelled"
     }
 }
@@ -66,11 +69,13 @@ pub fn StreamError.code(e: StreamError) -> Option<str> {
         .Aborted { .. } => .Some(STREAM_ABORTED)
         .Closed { .. } => .Some(STREAM_CLOSED)
         .InUse { .. } => .Some(STREAM_IN_USE)
+        .Timeout => .Some("TIMEOUT")
         _ => .None
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
 pub enum Direction { Read, Write }
 
 fn Direction.name(d: Direction) -> str {
@@ -81,7 +86,7 @@ fn Direction.name(d: Direction) -> str {
 }
 
 /// The reference of one end of a pipe, as payloads and results carry it.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Reference {
     pub channel_id: str
     pub access_key: str
@@ -220,13 +225,20 @@ pub enum Item {
 pub struct Input {
     endpoint: iii.ws.Endpoint
     headers: Vec<str>
+    /// How long a read waits for the next item. Then it fails with `Timeout`, and may be tried again.
+    pub timeout: Option<std.time.Duration>
     socket: Option<iii.ws.Socket>
+    /// What [[Input.read]] left of the last bytes.
+    rest: Vec<u8>
     ended: bool
     failed: Option<StreamError>
 }
 
 pub fn Input.new(reference: Reference, engine: iii.ws.Endpoint, headers: Vec<str>) -> Input {
-    Input { endpoint: reference.at(engine), headers: headers.clone(), socket: .None, ended: false, failed: .None }
+    Input {
+        endpoint: reference.at(engine), headers: headers.clone(), timeout: .None
+        socket: .None, rest: [], ended: false, failed: .None
+    }
 }
 
 pub fn Input.close(move s: Input) needs { iii.World } {
@@ -237,15 +249,16 @@ pub fn Input.close(move s: Input) needs { iii.World } {
 /// Why it ended before its end, if so.
 pub fn Input.failure(s: Input) -> Option<StreamError> { s.failed.clone() }
 
-/// The next item, or `None` at the end. A wait that is cancelled loses nothing.
+/// The next item, or `None` at the end. A wait cut short loses nothing.
 pub fn Input.next(mut s: Input) -> Option<Item> needs { iii.World } fails { StreamError } {
+    if s.rest.len() > 0 { return .Some(.Bytes(std.mem.replace(mut s.rest, []))) }
     if s.failed is .Some(e) { fail e.clone() }
     if s.ended { return .None }
     let opened = s.socket.take()
-    let got: Result<Option<Item>, StreamError> = try s.read(mut opened)
+    let got: Result<Option<Item>, StreamError> = try s.receive(mut opened)
     let over = match got {
         .Ok(.Some(_)) => false
-        .Err(.Cancelled) => false
+        .Err(.Cancelled) | .Err(.Timeout) => false
         .Ok(.None) => {
             s.ended = true
             true
@@ -265,7 +278,7 @@ pub fn Input.next(mut s: Input) -> Option<Item> needs { iii.World } fails { Stre
     got?
 }
 
-priv fn Input.read(s: Input, mut open: Option<iii.ws.Socket>) -> Option<Item> needs { iii.World } fails { StreamError } {
+priv fn Input.receive(s: Input, mut open: Option<iii.ws.Socket>) -> Option<Item> needs { iii.World } fails { StreamError } {
     let taken = open.take()
     let socket: iii.ws.Socket = match move taken {
         .Some(one) => one
@@ -274,14 +287,15 @@ priv fn Input.read(s: Input, mut open: Option<iii.ws.Socket>) -> Option<Item> ne
             e => fail .Unreachable(e.message()),
         }
     }
-    let got: Result<Option<Item>, StreamError> = try next_item(mut socket)
+    let deadline: u64 = if s.timeout is .Some(d) { iii.ws.now_ns() + std.num.max(d.ns, 0).to_u64() } else { NEVER }
+    let got: Result<Option<Item>, StreamError> = try next_item(mut socket, deadline)
     if move std.mem.replace(mut open, .Some(socket)) is .Some(before) { before.close() }
     got?
 }
 
-priv fn next_item(mut socket: iii.ws.Socket) -> Option<Item> needs { iii.World } fails { StreamError } {
+priv fn next_item(mut socket: iii.ws.Socket, deadline: u64) -> Option<Item> needs { iii.World } fails { StreamError } {
     loop {
-        let event = try { socket.next(NEVER)? } catch {
+        let event = try { socket.next(deadline)? } catch {
             iii.ws.WsError.Stopped => fail .Cancelled,
             e => fail lost(e),
         }
@@ -301,12 +315,27 @@ priv fn next_item(mut socket: iii.ws.Socket) -> Option<Item> needs { iii.World }
                 if code == iii.ws.NORMAL_CLOSURE || code == iii.ws.NO_STATUS { return .None }
                 fail .Aborted(if reason.len() == 0 { "channel closed with code $code" } else { reason })
             }
-            .Some(.Pong) | .None => ()
+            .Some(.Pong) => ()
+            .None => fail .Timeout
         }
     }
 }
 
 priv fn lost(why: iii.ws.WsError) -> StreamError { .Aborted("connection lost: ${why.message()}") }
+
+/// The next bytes, `limit` of them at most, or none at the end; text messages are passed over. The
+/// next read goes on where this one stopped.
+pub fn Input.read(mut s: Input, limit: u64) -> Vec<u8> needs { iii.World } fails { StreamError } {
+    while move s.next()? is .Some(item) {
+        if move item is .Bytes { bytes } {
+            if bytes.len() == 0 { continue }
+            if bytes.len() <= limit { return bytes }
+            s.rest.push_bytes(bytes[limit..])
+            return bytes[..limit].to_vec()
+        }
+    }
+    []
+}
 
 /// All the bytes to the end, at most `limit`; text messages are passed over.
 pub fn Input.read_all(mut s: Input, limit: u64) -> Vec<u8> needs { iii.World } fails { StreamError } {
