@@ -123,3 +123,9 @@ pub fn object_of(move members: Map<str, std.json.Value>) -> std.json.Value {
     }
     .Object { keys, values }
 }
+
+/// JSON text a function gave, as a value. Text that isn't JSON is worth nothing.
+fn parsed(text: str) -> std.json.Value {
+    let value: Option<std.json.Value> = (try parse(text)).ok()
+    value ?? .Null
+}

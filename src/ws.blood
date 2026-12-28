@@ -14,6 +14,13 @@ const OP_CLOSE: u8 = 0x8
 const OP_PING: u8 = 0x9
 const OP_PONG: u8 = 0xA
 
+/// The most bytes of a reason that fit a control frame, after its status.
+const LONGEST_REASON: u64 = 123
+
+pub const NORMAL_CLOSURE: u16 = 1000
+pub const NO_STATUS: u16 = 1005
+pub const INTERNAL_ERROR: u16 = 1011
+
 /// The largest message taken from the peer, as the Rust SDK takes.
 pub const MAX_MESSAGE_BYTES: u64 = 67_108_864
 
@@ -26,6 +33,8 @@ pub enum WsError {
     Protocol { what: str }
     TooLarge { bytes: u64 }
     Io { cause: str }
+    /// The task that waited was cancelled, or its time is over.
+    Stopped
 }
 
 /// Why the connection can't go on, in one line.
@@ -36,6 +45,7 @@ pub fn WsError.message(e: WsError) -> str {
         .Protocol { what } => "WebSocket protocol error: $what"
         .TooLarge { bytes } => "a message of $bytes bytes is over the limit"
         .Io { cause } => cause.clone()
+        .Stopped => "the wait was cancelled"
     }
 }
 
@@ -139,8 +149,9 @@ pub fn read_response(got: [u8], key: str) -> Option<u64> fails { WsError } {
 
 @derive(Copy, Eq, Show)
 pub enum Event {
-    /// A whole message, text or binary: see [[Inbox.body]].
-    Data
+    /// A whole message: see [[Inbox.body]].
+    Text
+    Binary
     Ping
     Pong
     Close
@@ -159,6 +170,8 @@ pub struct Inbox {
     /// The fragments of a message whose last frame is still to come.
     priv partial: std.bytes.Bytes
     priv in_message: bool
+    /// What the message at hand is.
+    priv kind: Event
 }
 
 pub fn Inbox.new() -> Inbox {
@@ -170,6 +183,7 @@ pub fn Inbox.new() -> Inbox {
         joined: false
         partial: std.bytes.Bytes.new()
         in_message: false
+        kind: .Text
     }
 }
 
@@ -235,6 +249,7 @@ pub fn Inbox.next(mut r: Inbox) -> Option<Event> fails { WsError } {
         if (!starts && opcode != OP_CONTINUATION) || starts == r.in_message {
             fail .Protocol("an unexpected data frame")
         }
+        if starts { r.kind = if opcode == OP_TEXT { .Text } else { .Binary } }
         if length > MAX_MESSAGE_BYTES || r.partial.len() + length > MAX_MESSAGE_BYTES {
             fail .TooLarge(length)
         }
@@ -246,12 +261,12 @@ pub fn Inbox.next(mut r: Inbox) -> Option<Event> fails { WsError } {
         r.from = r.at + head
         r.to = r.from + length
         r.at = r.to
-        if last && !r.in_message { return .Some(.Data) }
+        if last && !r.in_message { return .Some(r.kind) }
         r.partial.push_bytes(r.data.view_range(r.from, r.to))
         r.in_message = !last
         if last {
             r.joined = true
-            return .Some(.Data)
+            return .Some(r.kind)
         }
     }
 }
@@ -300,8 +315,28 @@ pub fn Frames.add_pong(mut w: Frames, payload: [u8]) needs { std.sys.Random } {
 }
 
 /// A close frame with the status 1000, normal closure.
-pub fn Frames.add_close(mut w: Frames) needs { std.sys.Random } {
-    add_frame(mut w, OP_CLOSE, true, b"\x03\xE8")
+pub fn Frames.add_close(mut w: Frames) needs { std.sys.Random } { w.add_close_for(NORMAL_CLOSURE, "") }
+
+/// A close frame that gives no status.
+pub fn Frames.add_end(mut w: Frames) needs { std.sys.Random } {
+    add_frame(mut w, OP_CLOSE, true, [])
+}
+
+/// A close frame that says why, as far as there is room for it.
+pub fn Frames.add_close_for(mut w: Frames, code: u16, reason: str) needs { std.sys.Random } {
+    let end = std.num.min(reason.len(), LONGEST_REASON)
+    // The bytes after the first of a character are `10xxxxxx`.
+    while end > 0 && end < reason.len() && (reason.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    let payload: Vec<u8> = []
+    payload.push_u16_be(code)
+    payload.push_str(reason[..end])
+    add_frame(mut w, OP_CLOSE, true, payload)
+}
+
+/// The status and the reason in the payload of a close frame.
+pub fn read_close(payload: [u8]) -> (u16, str) {
+    if payload.len() < 2 { return (NO_STATUS, "") }
+    (std.bytes.load_u16_be(payload, 0), std.text.from_utf8_lossy(payload[2..]))
 }
 
 priv fn add_frame(mut w: Frames, opcode: u8, last: bool, payload: [u8]) needs { std.sys.Random } {

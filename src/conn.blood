@@ -112,7 +112,7 @@ pub fn Waiter.wait(mut w: Waiter, deadline: u64) -> WaitEnd needs { std.sys.Poll
     let sources = w.sources
     let won: Option<u32> = try { std.sync.wait_any(mut w.slot, sources, .Some(deadline))? } catch {
         std.sys.IoError { kind, path } => fail .Io("$path $kind"),
-        std.tasks.Cancelled { .. } => fail .Io("the worker stops"),
+        std.tasks.Cancelled { .. } => fail .Stopped,
     }
     match won {
         .Some(0) => .Ready
@@ -179,6 +179,52 @@ pub fn read_plain(fd: std.os.Fd, mut inbox: Inbox) -> Got needs { std.sys.Net } 
         e => fail .Io("$e"),
     }
     if n == 0 { .End } else { .Bytes }
+}
+
+/// A connection that one task reads and writes.
+pub struct Socket {
+    link: Link
+    waiter: Waiter
+    pub inbox: Inbox
+    pub frames: Frames
+}
+
+/// Connects within `timeout_ns`.
+pub fn Socket.connect(endpoint: Endpoint, headers: [str], timeout_ns: u64) -> Socket needs { iii.World } fails { WsError } {
+    let inbox = Inbox.new()
+    let link = dial(endpoint, headers, timeout_ns, mut inbox)?
+    let watched: Result<Waiter, WsError> = try link.waiter()
+    match move watched {
+        .Ok(waiter) => Socket { link, waiter, inbox, frames: Frames.new() }
+        .Err(e) => {
+            link.close()
+            fail e
+        }
+    }
+}
+
+/// The next message, or `None` when none came until `deadline`, a time of [[now_ns]]. Its payload is
+/// in `inbox`.
+pub fn Socket.next(mut s: Socket, deadline: u64) -> Option<Event> needs { iii.World } fails { WsError } {
+    loop {
+        if s.inbox.next()? is .Some(event) { return .Some(event) }
+        match s.link.read(mut s.inbox)? {
+            .Bytes => ()
+            .Nothing => if s.waiter.wait(deadline)? is .Late { return .None }
+            .End => fail .Io("the connection was closed")
+        }
+    }
+}
+
+/// Writes the frames made so far.
+pub fn Socket.flush(mut s: Socket, timeout_ns: u64) needs { iii.World } fails { WsError } {
+    if !s.frames.is_empty() { s.link.write(mut s.frames, timeout_ns)? }
+}
+
+pub fn Socket.close(move s: Socket) needs { iii.World } {
+    let Socket { link, waiter, inbox: _, frames: _ } = s
+    waiter.close()
+    link.close()
 }
 
 /// Writes all of `frames`, and waits for room while there is none.
