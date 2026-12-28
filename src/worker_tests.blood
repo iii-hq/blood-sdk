@@ -587,7 +587,7 @@ test "the engine hears of the local calls its observers listen to" {
 // ---- the end ----
 
 fn answer_and_stop(w: Worker, door: iii.fake.Door, notes: Notes) needs { iii.World } fails { std.sys.IoError } {
-    let engine = open_with(door, "s::slow")?
+    let engine = open_with(door, "s::cut")?
     defer engine.hang_up()
     invoke(engine, "s::early", FIRST, "1")?
     assert engine.receive()?.ends_with("\"result\":\"on its way\"}")
@@ -596,8 +596,8 @@ fn answer_and_stop(w: Worker, door: iii.fake.Door, notes: Notes) needs { iii.Wor
     assert engine.receive()?.contains("\"code\":\"EMPTY\"")
     invoke(engine, "s::nowhere", THIRD, "null")?
     assert engine.receive()?.contains("\"code\":\"function_not_found\"")
-    invoke(engine, "s::slow", THIRD, "5")?
-    while w.activity.with({ mut a => a.running }) < 2 { nap(1) }
+    invoke(engine, "s::cut", THIRD, "5")?
+    while !notes.story().contains("began") { nap(1) }
     w.client.stop()
     assert engine.receive()?.ends_with("\"result\":5}")
 }
@@ -611,7 +611,7 @@ test "a function may answer before it ends, and calls end before the worker" {
         let w = test_worker(door)?
         defer w.close()
         w.register(Registration { id: "s::early", streaming: true })
-        w.register(Registration { id: "s::slow" })
+        w.register(Registration { id: "s::cut" })
         scope {
             let running = fork { play(w) }
             let done: Result<(), std.sys.IoError> = try answer_and_stop(w, door, notes)
@@ -621,7 +621,7 @@ test "a function may answer before it ends, and calls end before the worker" {
         }
     }
     let story = notes.story()
-    assert story == "went on"
+    assert story == "began; went on" || story == "went on; began"
 }
 
 fn cut_short(w: Worker, door: iii.fake.Door, notes: Notes) needs { iii.World } fails { std.sys.IoError } {
