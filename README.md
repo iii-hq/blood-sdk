@@ -144,7 +144,9 @@ Most programs need only `Worker`. The comment at the top of [`client.blood`](src
 - `with_timeout` can't hold a stream that is read: give `Input` a `timeout` instead.
 - `namespace` is a word of Blood: the field is called `space` here.
 - Request and response schemas are written by hand, as JSON text in `Registration`.
-- The effects of a worker are the word of its author (`self-declared`): `fx::check` doesn't read Blood yet.
+- The effects of a worker are the word of its author (`self-declared`): `fx::check` doesn't read Blood yet. A tool that
+  knows more says what it did in `iii.fx.EarnedBy`, or as `earned_by` in `interface.json`, and the engine gives the
+  grade from that.
 
 ## Development
 

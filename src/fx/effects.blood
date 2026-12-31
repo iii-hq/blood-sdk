@@ -19,7 +19,9 @@
 ///
 /// The engine's own check (`fx::check`) reads the source of a worker and writes `interface.json`, but
 /// not of one in Blood. So the registration carries what the author wrote, with the grade that says
-/// so: `self-declared`. A function that `interface.json` has keeps what the file says.
+/// so: `self-declared`. A tool that looked at the function says in [[EarnedBy]] what it did, here or
+/// as `earned_by` in `interface.json`, and the engine gives the grade from that. A function that
+/// `interface.json` has keeps what the file says.
 namespace iii.fx
 
 /// Where the address of a host comes from. The value is always the whole address: a URL, or a host
@@ -183,20 +185,85 @@ priv fn effect_of(kind: str, name: str, place: str) -> Effect {
     Effect { entry: "{\"kind\":\"$kind\",\"name\":${iii.quoted(name)},\"place\":$place}" }
 }
 
+/// How a tool knows the effects of a function.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    /// The author wrote them down.
+    Stated
+    /// It read the code, and did not follow each path.
+    Read
+    /// It ran the function and compared.
+    Tested
+    /// A compiler took them from each path of the code.
+    Compiled
+    /// A checker accepted a proof about the code.
+    Proved
+}
+
+/// What a tool did to know the effects of a function. It says no grade: the engine works that out, by
+/// one rule for each language.
+@derive(Eq, Show)
+pub struct EarnedBy {
+    /// The tool and its version, as `blood 0.0.29`.
+    pub tool: str
+    pub method: Method
+    /// What can hide an effect from the tool, as a call into C. `None` says that the tool doesn't
+    /// look for it, an empty list that there is nothing.
+    pub gaps: Option<Vec<str>> = .None
+    /// What it takes as true with no check.
+    pub assumes: Vec<str> = []
+    /// The cases of a test: how many, and how many passed.
+    pub cases: Option<(u64, u64)> = .None
+    /// The lines of the function: how many, and how many ran.
+    pub lines: Option<(u64, u64)> = .None
+}
+
 /// All that a function does, on its registration. An empty list says that it does nothing outside
 /// its own process.
 @derive(Eq, Show)
 pub struct Effects {
     pub list: Vec<Effect>
     pub laws: Vec<Law> = []
+    /// `None`: the list is the word of the author.
+    pub earned_by: Option<EarnedBy> = .None
 }
 
 /// As the engine takes them: the author's word is the grade `self-declared`.
 pub fn Effects.json(e: Effects) -> str {
     let list = std.text.join([effect.entry.clone() for effect in e.list], ",")
     let laws = std.text.join([law_text(law) for law in e.laws], ",")
-    "{\"list\":[$list],\"grade\":\"self-declared\",\"laws\":[$laws]}"
+    match e.earned_by {
+        .Some(by) => "{\"list\":[$list],\"laws\":[$laws],\"earned_by\":${by.json()}}"
+        .None => "{\"list\":[$list],\"grade\":\"self-declared\",\"laws\":[$laws]}"
+    }
 }
+
+/// As the engine takes it.
+pub fn EarnedBy.json(by: EarnedBy) -> str {
+    let method = match by.method {
+        .Stated => "stated"
+        .Read => "read"
+        .Tested => "tested"
+        .Compiled => "compiled"
+        .Proved => "proved"
+    }
+    let gaps = match by.gaps {
+        .Some(gaps) => ",\"gaps\":[${quoted_all(gaps)}]"
+        .None => ""
+    }
+    let assumes = if by.assumes.len() == 0 { "" } else { ",\"assumes\":[${quoted_all(by.assumes)}]" }
+    let cases = match by.cases {
+        .Some((all, passed)) => ",\"cases\":{\"all\":$all,\"passed\":$passed}"
+        .None => ""
+    }
+    let lines = match by.lines {
+        .Some((all, ran)) => ",\"lines\":{\"all\":$all,\"ran\":$ran}"
+        .None => ""
+    }
+    "{\"tool\":${iii.quoted(by.tool)},\"method\":\"$method\",\"language\":\"blood\"$gaps$assumes$cases$lines}"
+}
+
+priv fn quoted_all(texts: Vec<str>) -> str { std.text.join([iii.quoted(text) for text in texts], ",") }
 
 priv fn law_text(law: Law) -> str {
     match law {

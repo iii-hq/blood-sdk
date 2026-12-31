@@ -107,8 +107,11 @@ priv fn read_functions(text: [u8]) -> Map<str, Entry> fails { LimitError } {
         let list = member_json(entries[i], "effects")
         let grade = member_json(entries[i], "grade")
         let laws = member_json(entries[i], "laws")
+        // What a tool did to know the effects: the engine gives the grade from it.
+        let earned = member_json(entries[i], "earned_by")
+        let earned_by = if earned == "null" { "" } else { ",\"earned_by\":$earned" }
         functions.insert(id, Entry {
-            effects: "{\"list\":$list,\"grade\":$grade,\"laws\":$laws}"
+            effects: "{\"list\":$list,\"grade\":$grade,\"laws\":$laws$earned_by}"
             request: schema_json(entries[i], "request")
             response: schema_json(entries[i], "response")
         })
